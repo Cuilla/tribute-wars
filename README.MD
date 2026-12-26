@@ -1,93 +1,90 @@
 # Tribute Wars: AI Spectator Arena
 
-Симулятор-наблюдатель на Rust и `macroquad`, в котором от 2 до 8 автономных ИИ-фракций добывают ресурсы, развивают армию, используют транспортную авиацию, сражаются между собой и платят обязательную дань в конце каждого цикла.
+An observer-style simulation built in Rust using `macroquad`, featuring 2 to 8 autonomous AI factions. These factions gather resources, build up armies, deploy transport aircraft, engage in combat, and must pay a mandatory tribute at the end of every cycle.
 
-## Основные правила и карта
+## Core Rules and Map
 
-- **Белые клетки** — полные залежи ресурсов (`100/100`). По мере добычи клетки темнеют от белого к серому и чёрному.
-- **Коричневые скалы** — непроходимые препятствия, генерируемые по сиду карты. Наземные юниты обходят их по алгоритму A\* без срезания углов по диагонали.
-- **Связность базы** — при генерации гарантируется, что между всеми базами существует проходимый маршрут.
-- **Циклы дани** — каждые `35` секунд проверяется квота. Стартовая квота и прирост зависят от размера карты:
+- **White cells** represent full resource deposits (`100/100`). As resources are extracted, these cells darken, shifting from white to gray and eventually black.
+- **Brown rocks** are impassable obstacles, generated based on a map seed. Ground units navigate around them using the A* algorithm, without cutting corners diagonally.
+- **Base connectivity** is guaranteed during map generation; a traversable path exists between all bases.
+- **Tribute cycles** occur every `35` seconds, at which point a quota is checked. The initial quota and the incremental increase depend on the map size:
 
-| Размер карты | Стартовая квота (C1) | Прирост за цикл |
+| Map Size | Initial Quota (C1) | Increase per Cycle |
 |---|---:|---:|
 | **Tiny (`28×28`)** | `120` | `+80` |
 | **Small (`38×38`)** | `155` | `+105` |
 | **Medium (`48×48`)** | `195` | `+135` |
 | **Large (`60×60`)** | `240` | `+170` |
 
-Фракция, не накопившая нужный объём ресурсов, автоматически уничтожается. В течение первого цикла (C1) всем ИИ запрещено строить военных — первый цикл полностью уходит на развитие экономики и подготовку к первой дани.
-- **Бонусная дань и награды** — при наличии достаточного излишка ИИ может отправить дополнительную дань и получить уникальное улучшение:
-  - **Hyper Drills (`DRL`)** — ускоряет добычу и увеличивает переносимый объём.
-  - **Aegis Armor (`ARM`)** — усиливает здоровье базы и всех юнитов (с частичным лечением).
-  - **Plasma Rifles (`PLS`)** — увеличивает урон и дальность стрельбы солдат.
-  - **Ion Thrusters (`THR`)** — повышает скорость передвижения наземных и воздушных юнитов.
-  - **Orbital Drop (`DRP`)** — мгновенно высаживает подкрепление (2 солдата и 1 рабочего).
-  - **Terra-Enricher (`TER`)** — восстанавливает ресурсы до максимума вокруг базы.
+Any faction that fails to accumulate the required amount of resources is automatically eliminated. During the first cycle (C1), all AI factions are prohibited from constructing military units—this period is dedicated entirely to economic development and preparation for the first tribute payment. - **Bonus Tribute and Rewards** — if there is a sufficient surplus, the AI ​​can send an additional tribute to receive a unique upgrade:
+- **Hyper Drills (`DRL`)** — accelerates resource extraction and increases carrying capacity. 
+- **Aegis Armor (`ARM`)** — boosts the health of the base and all units (includes partial healing). 
+- **Plasma Rifles (`PLS`)** — increases the damage and firing range of soldiers. 
+- **Ion Thrusters (`THR`)** — increases the movement speed of ground and air units. 
+- **Orbital Drop (`DRP`)** — instantly deploys reinforcements (2 soldiers and 1 worker). 
+- **Terra-Enricher (`TER`)** — restores resources to their maximum level around the base.
 
-## Юниты
+## Units
 
-| Юнит | Стоимость | HP | Особенности |
+| Unit | Cost | HP | Features |
 |---|---:|---:|---|
-| **Рабочий (Worker)** | `25` | `45` | Ромб. Добывает ресурсы на белых клетках и относит их на базу. |
-| **Солдат (Soldier)** | `45` | `95` | Круг с белым кольцом. Защищает базу, атакует вражеских юнитов (включая самолёты) и базы. |
-| **Самолёт (Plane)** | `75` | `120` | Летает напрямую **над скалами** со скоростью `6.2`. Перевозит до **3 юнитов** (рабочих и солдат). |
+| **Worker** | `25` | `45` | Rhombus-shaped. Gathers resources from white tiles and transports them to the base. |
+| **Soldier** | `45` | `95` | Circle with a white ring. Defends the base and attacks enemy units (including aircraft) and bases. |
+| **Plane** | `75` | `120` | Flies directly **over cliffs** at a speed of `6.2`. Can transport up to **3 units** (workers and soldiers). |
 
-### Логика самолётов
-- **Assault** — забирает солдат у своей базы, перелетает скалы и высаживает их рядом с ближайшей вражеской базой.
-- **Mining** — забирает рабочих и доставляет их к удалённым богатым залежам ресурсов.
-- **Индикаторы на корпусе** — под самолётом отображаются 3 слота груза (зелёная точка — рабочий, белая — солдат, пустой круг — свободное место).
-- **При сбитии** — пассажиры экстренно катапультируются на ближайшую проходимую клетку с потерей части HP (если рядом только скалы, юнит теряется).
+### Aircraft Logic
+- **Assault** — picks up soldiers from its own base, flies over cliffs, and deploys them near the nearest enemy base.
+- **Mining** — picks up workers and transports them to distant, resource-rich deposits. - **On-board Indicators** — three cargo slots are displayed beneath the aircraft (a green dot represents a worker, a white dot represents a soldier, and an empty circle indicates an available slot).
+- **Upon Being Shot Down** — passengers perform an emergency ejection to the nearest traversable tile, sustaining a loss of HP (if only impassable terrain, such as cliffs, is nearby, the unit is lost).
 
-## Личности ИИ
+## AI Personalities
 
-Каждая фракция случайно получает одну из стратегий:
-- **Balanced** — баланс экономики, армии, самолётов и резерва дани.
-- **Aggressive** — приоритет на солдат и транспортную авиацию (`2` самолёта), меньший порог рабочих.
-- **Economic** — больше рабочих (`7`), охотнее вкладывается в бонусную дань.
-- **Tribute Hunter** — заранее копит крупный резерв, чтобы регулярно забирать награды за дополнительную дань.
+Each faction is randomly assigned one of the following strategies:
+- **Balanced** — maintains a balance between the economy, military, aircraft, and tribute reserves.
+- **Aggressive** — prioritizes soldiers and transport aircraft (2 planes), with a lower threshold for the number of workers.
+- **Economic** — focuses on a higher number of workers (7) and is more inclined to invest in tribute bonuses.
+- **Tribute Hunter** — accumulates a large reserve in advance to consistently claim rewards for additional tribute.
 
-## Окно лога решений ИИ (отдельное окно)
+## AI Decision Log Window (Separate Window)
 
-В режиме симуляции лог решений ИИ открывается в **отдельном системном окне** ОС, которое можно свободно переносить на другой монитор и менять его размер независимо от окна игры.
-- Открытие / закрытие: кнопка **`Open AI Decision Log Window (L)`** в боковой панели или клавиша **`L`**.
-- **Фильтры**: по категории (`ALL`, `PROD`, `TRIB`, `CMBT`, `MINE`, `AIR`) и по фракции.
-- **Копирование**: кнопка **`Copy`** (или **`Ctrl+C`** в окне лога) копирует отфильтрованный список решений в буфер обмена.
-- **Управление списком**: прокрутка колесом мыши, режим **`Follow` / `Hold`** (автопрокрутка к новым записям), кнопка **`Clear`**.
-- При закрытии игры или возврате в главное меню отдельное окно лога автоматически закрывается.
+In simulation mode, the AI ​​decision log opens in a **separate system window**, which can be moved to another monitor and resized independently of the main game window.
+- Opening/Closing: Use the **`Open AI Decision Log Window (L)`** button in the side panel or press the **`L`** key.
+- **Filters**: Available by category (`ALL`, `PROD`, `TRIB`, `CMBT`, `MINE`, `AIR`) and by faction.
+- **Copying**: The **`Copy`** button (or **`Ctrl+C`** while in the log window) copies the filtered list of decisions to the clipboard.
+- **List Management**: Supports mouse-wheel scrolling, **`Follow` / `Hold`** modes (for automatic scrolling to new entries), and a **`Clear`** button. - When closing the game or returning to the main menu, the separate log window closes automatically.
 
-## Копирование Event Log
+## Copying the Event Log
 
-В боковой панели игры рядом с заголовком **`EVENT LOG`** есть кнопка **`Copy`**, которая копирует историю событий матча (до 50 последних записей в хронологическом порядке) в буфер обмена.
+In the game's side panel, next to the **`EVENT LOG`** heading, there is a **`Copy`** button that copies the match event history (up to the 50 most recent entries, in chronological order) to the clipboard.
 
-## Управление
+## Controls
 
-- **`W / A / S / D`** или стрелки — перемещение камеры.
-- **ПКМ / СКМ + перетаскивание** — панорамирование карты.
-- **Колесо мыши** — масштабирование (к курсору).
-- **`R`** — сбросить камеру по центру карты.
-- **`Space`** — пауза / продолжить.
-- **`L`** — открыть / закрыть окно лога решений ИИ.
-- **`Enter`** (в главном меню) — запустить симуляцию.
+- **`W / A / S / D`** or arrow keys — move the camera.
+- **Right-click / Middle-click + drag** — pan the map.
+- **Mouse wheel** — zoom (centered on the cursor).
+- **`R`** — reset the camera to the center of the map.
+- **`Space`** — pause / resume.
+- **`L`** — open / close the AI ​​decision log window.
+- **`Enter`** (in the main menu) — start the simulation.
 
-## Структура проекта
+## Project Structure
 
-- `src/main.rs` — точка входа, выбор режима запуска (игра или отдельное окно лога) и главный цикл.
-- `src/rng.rs` — детерминированный генератор случайных чисел и шум (`SplitMix64`, `fbm_noise`).
-- `src/types.rs` — константы, квоты по размерам карт, структуры юнитов/фракций/логов и типы действий.
-- `src/grid.rs` — генерация карты (белые ресурсы и скалы), связность и поиск пути A\*.
-- `src/game.rs` — симуляция, ИИ производства, логика рабочих/солдат/самолётов, циклы дани, копирование Event Log и отправка решений в IPC-файл.
-- `src/log_window.rs` — управление процессом отдельного окна лога решений ИИ, чтение IPC-файла, фильтры, прокрутка и копирование.
-- `src/render.rs` — отрисовка карты, юнитов, самолётов, эффектов и боковой панели с кнопкой копирования Event Log.
-- `src/ui.rs` — кнопки и экран начальной настройки.
+- `src/main.rs` — entry point, selection of the launch mode (game or separate log window), and the main loop.
+- `src/rng.rs` — deterministic random number generator and noise functions (`SplitMix64`, `fbm_noise`).
+- `src/types.rs` — constants, map size quotas, structures for units/factions/logs, and action types.
+- `src/grid.rs` — map generation (resources and rocks),connectivity, and A* pathfinding.
+- `src/game.rs` — simulation, production AI, logic for workers/soldiers/aircraft, tribute cycles, copying the Event Log, and sending decisions to an IPC file.
+- `src/log_window.rs` — managing a separate window process for the AI ​​decision log, reading the IPC file, and handling filters, scrolling, and copying.
+- `src/render.rs` — rendering the map, units, aircraft, effects, and the sidebar (which includes an "Event Log" copy button).
+- `src/ui.rs` — buttons and the initial setup screen.
 
-## Сборка и запуск
+## Building and Running
 
 ```bash
 cargo run --release
 ```
 
-Для сборки исполняемого файла без запуска:
+To build the executable without running it:
 
 ```bash
 cargo build --release
