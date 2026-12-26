@@ -1,0 +1,1922 @@
+use crate::grid::Grid;
+use crate::log_window::LogWindowHandle;
+use crate::rng::SeededRng;
+use crate::types::*;
+use macroquad::miniquad::window::clipboard_set;
+use macroquad::prelude::*;
+use std::collections::VecDeque;
+
+pub struct GameState {
+    pub seed: u64,
+    pub rng: SeededRng,
+    pub grid: Grid,
+    pub players: Vec<Player>,
+    pub units: Vec<Unit>,
+    pub effects: Vec<VisualEffect>,
+    pub logs: VecDeque<(String, Color)>,
+    pub event_copy_timer: f32,
+    pub log_window: LogWindowHandle,
+    pub sim_time: f32,
+    pub cycle_number: u32,
+    pub cycle_timer: f32,
+    pub cycle_duration: f32,
+    pub cycle_quota: f32,
+    pub cycle_quota_step: f32,
+    pub sim_speed: f32,
+    pub paused: bool,
+    pub winner: Option<String>,
+    pub cam_x: f32,
+    pub cam_y: f32,
+    pub tile_px: f32,
+    pub dragging: bool,
+    pub last_mouse: (f32, f32),
+}
+
+impl GameState {
+    pub fn new(seed: u64, map_size: usize, num_players: usize) -> Self {
+        let mut rng = SeededRng::new(seed);
+        let mut grid = Grid::new(map_size, map_size, seed);
+
+        let cx = map_size as f32 / 2.0;
+        let cy = map_size as f32 / 2.0;
+        let max_r = (map_size as f32 * 0.5 - 3.5).max(5.0);
+        let radius = if map_size <= 32 {
+            max_r
+        } else {
+            (map_size as f32 * 0.39).min(max_r)
+        };
+        let angle_jitter = if map_size <= 32 { 0.03 } else { 0.1 };
+        let radial_span = if map_size <= 32 { 0.02 } else { 0.1 };
+        let base_angle_offset = rng.next_f32() * std::f32::consts::TAU;
+
+        let mut base_f: Vec<(f32, f32)> = Vec::with_capacity(num_players);
+        for i in 0..num_players {
+            let angle = base_angle_offset
+                + (i as f32 / num_players as f32) * std::f32::consts::TAU
+                + (rng.next_f32() - 0.5) * angle_jitter;
+            let r = radius * (1.0 - radial_span * 0.5 + rng.next_f32() * radial_span);
+            let bx = (cx + angle.cos() * r).clamp(3.0, (map_size - 4) as f32);
+            let by = (cy + angle.sin() * r).clamp(3.0, (map_size - 4) as f32);
+            base_f.push((bx, by));
+        }
+
+        let target_sep = if num_players > 1 {
+            2.0 * radius * (std::f32::consts::PI / num_players as f32).sin() * 0.96
+        } else {
+            0.0
+        };
+        for _ in 0..8 {
+            for i in 0..num_players {
+                let mut fx = 0.0f32;
+                let mut fy = 0.0f32;
+                for j in 0..num_players {
+                    if i == j {
+                        continue;
+                    }
+                    let dx = base_f[i].0 - base_f[j].0;
+                    let dy = base_f[i].1 - base_f[j].1;
+                    let d = (dx * dx + dy * dy).sqrt().max(0.01);
+                    if d < target_sep {
+                        let push = (target_sep - d) * 0.35;
+                        fx += (dx / d) * push;
+                        fy += (dy / d) * push;
+                    }
+                }
+                base_f[i].0 = (base_f[i].0 + fx).clamp(3.0, (map_size - 4) as f32);
+                base_f[i].1 = (base_f[i].1 + fy).clamp(3.0, (map_size - 4) as f32);
+            }
+        }
+
+        let mut base_positions = Vec::with_capacity(num_players);
+        for (fx, fy) in base_f {
+            let bx = fx.round().clamp(3.0, (map_size - 4) as f32) as usize;
+            let by = fy.round().clamp(3.0, (map_size - 4) as f32) as usize;
+            base_positions.push((bx, by));
+            grid.clear_area(bx, by, 2, true);
+        }
+
+        grid.ensure_connectivity(&base_positions);
+
+        let personalities = [
+            AiPersonality::Balanced,
+            AiPersonality::Aggressive,
+            AiPersonality::Economic,
+            AiPersonality::TributeHunter,
+        ];
+
+        let mut players = Vec::with_capacity(num_players);
+        let mut units = Vec::new();
+
+        for i in 0..num_players {
+            let p_idx = rng.range_usize(0, personalities.len());
+            let base_tile = base_positions[i];
+            let p = Player {
+                id: i,
+                name: faction_name(i).to_string(),
+                color: player_palette(i),
+                personality: personalities[p_idx],
+                alive: true,
+                eliminated_reason: String::new(),
+                base_tile,
+                base_hp: 500.0,
+                base_max_hp: 500.0,
+                resources: 35.0,
+                total_mined: 0.0,
+                total_tribute_sent: 0.0,
+                build_cooldown: 1.0,
+                emergency_worker_cooldown: 0.0,
+                plane_rebuild_cooldown: 0.0,
+                urgent_logged_cycle: 0,
+                last_base_hp_alert: 100,
+                rewards: Vec::new(),
+                mining_mult: 1.0,
+                carry_mult: 1.0,
+                hp_mult: 1.0,
+                dmg_mult: 1.0,
+                speed_mult: 1.0,
+            };
+
+            units.push(Self::make_unit(
+                i,
+                UnitKind::Worker,
+                base_tile.0 as f32 + 0.5,
+                base_tile.1 as f32 + 1.2,
+                1.0,
+            ));
+
+            players.push(p);
+        }
+
+        let (initial_quota, quota_step) = quota_for_map(map_size);
+        let mut log_window = LogWindowHandle::new();
+        log_window.reset(seed, map_size, num_players);
+
+        let mut state = Self {
+            seed,
+            rng,
+            grid,
+            players,
+            units,
+            effects: Vec::new(),
+            logs: VecDeque::new(),
+            event_copy_timer: 0.0,
+            log_window,
+            sim_time: 0.0,
+            cycle_number: 1,
+            cycle_timer: BASE_CYCLE_DURATION,
+            cycle_duration: BASE_CYCLE_DURATION,
+            cycle_quota: initial_quota,
+            cycle_quota_step: quota_step,
+            sim_speed: 1.0,
+            paused: false,
+            winner: None,
+            cam_x: 0.0,
+            cam_y: 0.0,
+            tile_px: 16.0,
+            dragging: false,
+            last_mouse: (0.0, 0.0),
+        };
+        state.reset_camera();
+        state.push_log(
+            format!(
+                "Simulation started! Seed: {} | Map: {}x{} | {} AIs",
+                seed, map_size, map_size, num_players
+            ),
+            Color::from_rgba(180, 220, 255, 255),
+        );
+        for i in 0..num_players {
+            let label = state.players[i].personality.label();
+            state.push_decision(
+                i,
+                DecisionCategory::Production,
+                format!("Spawned with 1 Worker ({})", label),
+            );
+        }
+        state
+    }
+
+    pub fn make_unit(owner: usize, kind: UnitKind, x: f32, y: f32, hp_mult: f32) -> Unit {
+        let base_hp = match kind {
+            UnitKind::Worker => 45.0,
+            UnitKind::Soldier => 95.0,
+            UnitKind::Plane => 120.0,
+        };
+        let max_hp = base_hp * hp_mult;
+        Unit {
+            owner,
+            kind,
+            alive: true,
+            x,
+            y,
+            heading: 0.0,
+            hp: max_hp,
+            max_hp,
+            carrying: 0.0,
+            worker_state: WorkerState::Seeking,
+            plane_state: PlaneState::Idle,
+            cargo: Vec::new(),
+            path: Vec::new(),
+            repath_timer: 0.0,
+            attack_cooldown: 0.0,
+            decision_cooldown: 0.0,
+            last_target_tag: 0,
+        }
+    }
+
+    pub fn count_units(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let n = self.players.len();
+        let mut workers = vec![0usize; n];
+        let mut soldiers = vec![0usize; n];
+        let mut planes = vec![0usize; n];
+
+        for u in &self.units {
+            if !u.alive {
+                continue;
+            }
+            match u.kind {
+                UnitKind::Worker => workers[u.owner] += 1,
+                UnitKind::Soldier => soldiers[u.owner] += 1,
+                UnitKind::Plane => {
+                    planes[u.owner] += 1;
+                    for c in &u.cargo {
+                        match c.kind {
+                            UnitKind::Worker => workers[u.owner] += 1,
+                            UnitKind::Soldier => soldiers[u.owner] += 1,
+                            UnitKind::Plane => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        (workers, soldiers, planes)
+    }
+
+    pub fn reset_camera(&mut self) {
+        let view_w = (screen_width() - SIDEBAR_WIDTH).max(200.0);
+        let view_h = screen_height().max(200.0);
+        let fit_px = ((view_w - 32.0) / self.grid.width as f32)
+            .min((view_h - 32.0) / self.grid.height as f32)
+            .clamp(6.0, 48.0);
+        self.tile_px = fit_px;
+        let map_w_px = self.grid.width as f32 * self.tile_px;
+        let map_h_px = self.grid.height as f32 * self.tile_px;
+        self.cam_x = (view_w - map_w_px) * 0.5;
+        self.cam_y = (view_h - map_h_px) * 0.5;
+    }
+
+    pub fn push_log(&mut self, msg: String, color: Color) {
+        self.logs.push_front((msg, color));
+        while self.logs.len() > 50 {
+            self.logs.pop_back();
+        }
+    }
+
+    pub fn copy_event_log(&mut self) {
+        let mut text = String::new();
+        for (msg, _) in self.logs.iter().rev() {
+            text.push_str(msg);
+            text.push_str("\r\n");
+        }
+        clipboard_set(&text);
+        self.event_copy_timer = 1.6;
+    }
+
+    pub fn push_decision(&mut self, player_idx: usize, category: DecisionCategory, message: String) {
+        if player_idx >= self.players.len() {
+            return;
+        }
+        let entry = AiDecisionEntry {
+            cycle: self.cycle_number,
+            time_in_sim: self.sim_time,
+            player_id: player_idx,
+            player_name: faction_short_name(player_idx).to_string(),
+            player_color: self.players[player_idx].color,
+            category,
+            message,
+        };
+        self.log_window.append(&entry);
+    }
+
+    pub fn update(&mut self, real_dt: f32) {
+        self.event_copy_timer = (self.event_copy_timer - real_dt).max(0.0);
+        self.handle_camera_input(real_dt);
+
+        if self.paused || self.winner.is_some() {
+            self.update_effects(real_dt);
+            return;
+        }
+
+        let total_dt = real_dt * self.sim_speed;
+        let steps = (total_dt / 0.033).ceil().max(1.0) as usize;
+        let step_dt = total_dt / steps as f32;
+
+        for _ in 0..steps {
+            if self.winner.is_some() {
+                break;
+            }
+            self.step_simulation(step_dt);
+        }
+    }
+
+    fn handle_camera_input(&mut self, dt: f32) {
+        let pan_speed = 420.0 * dt;
+        if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
+            self.cam_y += pan_speed;
+        }
+        if is_key_down(KeyCode::S) || is_key_down(KeyCode::Down) {
+            self.cam_y -= pan_speed;
+        }
+        if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
+            self.cam_x += pan_speed;
+        }
+        if is_key_down(KeyCode::D) || is_key_down(KeyCode::Right) {
+            self.cam_x -= pan_speed;
+        }
+        if is_key_pressed(KeyCode::R) {
+            self.reset_camera();
+        }
+        if is_key_pressed(KeyCode::Space) {
+            self.paused = !self.paused;
+        }
+        if is_key_pressed(KeyCode::L) {
+            self.log_window.toggle();
+        }
+
+        let (mx, my) = mouse_position();
+        let view_w = screen_width() - SIDEBAR_WIDTH;
+
+        if mx < view_w {
+            let (_, wy) = mouse_wheel();
+            if wy.abs() > 0.01 {
+                let zoom_factor = if wy > 0.0 { 1.12 } else { 0.89 };
+                let old_px = self.tile_px;
+                let new_px = (old_px * zoom_factor).clamp(5.0, 64.0);
+                let world_x = (mx - self.cam_x) / old_px;
+                let world_y = (my - self.cam_y) / old_px;
+                self.tile_px = new_px;
+                self.cam_x = mx - world_x * new_px;
+                self.cam_y = my - world_y * new_px;
+            }
+
+            if is_mouse_button_pressed(MouseButton::Right)
+                || is_mouse_button_pressed(MouseButton::Middle)
+            {
+                self.dragging = true;
+                self.last_mouse = (mx, my);
+            }
+        }
+
+        if is_mouse_button_down(MouseButton::Right) || is_mouse_button_down(MouseButton::Middle) {
+            if self.dragging {
+                self.cam_x += mx - self.last_mouse.0;
+                self.cam_y += my - self.last_mouse.1;
+                self.last_mouse = (mx, my);
+            }
+        } else {
+            self.dragging = false;
+        }
+    }
+
+    fn update_effects(&mut self, dt: f32) {
+        for eff in &mut self.effects {
+            match eff {
+                VisualEffect::Laser { ttl, .. } => *ttl -= dt,
+                VisualEffect::Ring { ttl, .. } => *ttl -= dt,
+            }
+        }
+        self.effects.retain(|e| match e {
+            VisualEffect::Laser { ttl, .. } => *ttl > 0.0,
+            VisualEffect::Ring { ttl, .. } => *ttl > 0.0,
+        });
+    }
+
+    fn step_simulation(&mut self, dt: f32) {
+        self.sim_time += dt;
+        self.update_effects(dt);
+
+        self.cycle_timer -= dt;
+        if self.cycle_timer <= 0.0 {
+            self.resolve_cycle();
+            if self.winner.is_some() {
+                return;
+            }
+        }
+
+        self.update_ai_production(dt);
+
+        let mut actions = Vec::new();
+        let unit_count = self.units.len();
+
+        for i in 0..unit_count {
+            if !self.units[i].alive {
+                continue;
+            }
+            let owner = self.units[i].owner;
+            if !self.players[owner].alive {
+                self.units[i].alive = false;
+                continue;
+            }
+
+            match self.units[i].kind {
+                UnitKind::Worker => self.update_worker(i, dt, &mut actions),
+                UnitKind::Soldier => self.update_soldier(i, dt, &mut actions),
+                UnitKind::Plane => self.update_plane(i, dt, &mut actions),
+            }
+        }
+
+        for act in actions {
+            match act {
+                SimAction::Deposit { player_idx, amount } => {
+                    if self.players[player_idx].alive {
+                        self.players[player_idx].resources += amount;
+                        self.players[player_idx].total_mined += amount;
+                        self.players[player_idx].emergency_worker_cooldown = 0.0;
+                    }
+                }
+                SimAction::SpawnLaser {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    color,
+                } => {
+                    self.effects.push(VisualEffect::Laser {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        color,
+                        ttl: 0.14,
+                        max_ttl: 0.14,
+                    });
+                }
+                SimAction::DamageUnit { target_idx, dmg } => {
+                    if target_idx < self.units.len() && self.units[target_idx].alive {
+                        self.units[target_idx].hp -= dmg;
+                        if self.units[target_idx].hp <= 0.0 {
+                            let is_plane = self.units[target_idx].kind == UnitKind::Plane;
+                            let ux = self.units[target_idx].x;
+                            let uy = self.units[target_idx].y;
+                            let owner = self.units[target_idx].owner;
+                            let col = self.players[owner].color;
+                            let cargo = std::mem::take(&mut self.units[target_idx].cargo);
+                            self.units[target_idx].alive = false;
+
+                            self.effects.push(VisualEffect::Ring {
+                                x: ux,
+                                y: uy,
+                                max_radius: if is_plane { 2.0 } else { 1.1 },
+                                color: col,
+                                ttl: if is_plane { 0.55 } else { 0.35 },
+                                max_ttl: if is_plane { 0.55 } else { 0.35 },
+                            });
+
+                            if is_plane {
+                                self.players[owner].plane_rebuild_cooldown = 18.0;
+                                let mut ejected = 0usize;
+                                let mut lost = 0usize;
+                                for c in cargo {
+                                    let ox = (self.rng.next_f32() - 0.5) * 1.4;
+                                    let oy = (self.rng.next_f32() - 0.5) * 1.4;
+                                    if let Some((px, py)) =
+                                        self.grid.find_nearest_passable(ux + ox, uy + oy, 2)
+                                    {
+                                        let mut u = Self::make_unit(
+                                            owner,
+                                            c.kind,
+                                            px as f32 + 0.5,
+                                            py as f32 + 0.5,
+                                            1.0,
+                                        );
+                                        u.max_hp = c.max_hp;
+                                        u.hp = (c.hp * 0.6).max(10.0).min(c.max_hp);
+                                        u.carrying = c.carrying;
+                                        if c.kind == UnitKind::Worker && c.carrying > 1.0 {
+                                            u.worker_state = WorkerState::Returning;
+                                        }
+                                        self.units.push(u);
+                                        ejected += 1;
+                                    } else {
+                                        lost += 1;
+                                    }
+                                }
+                                self.push_decision(
+                                    owner,
+                                    DecisionCategory::Transport,
+                                    format!(
+                                        "Plane lost! Ejected {}, lost {}. Ground fallback 18s",
+                                        ejected, lost
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                SimAction::DamageBase {
+                    player_idx,
+                    attacker_idx,
+                    dmg,
+                } => {
+                    if self.players[player_idx].alive {
+                        self.players[player_idx].base_hp =
+                            (self.players[player_idx].base_hp - dmg).max(0.0);
+                        let hp = self.players[player_idx].base_hp;
+                        let max_hp = self.players[player_idx].base_max_hp;
+                        let pct = ((hp / max_hp) * 100.0).ceil() as u8;
+                        let attacker_name = faction_short_name(attacker_idx);
+
+                        if hp <= 0.0 {
+                            self.push_decision(
+                                player_idx,
+                                DecisionCategory::Combat,
+                                format!("Base DESTROYED by {}!", attacker_name),
+                            );
+                            self.push_decision(
+                                attacker_idx,
+                                DecisionCategory::Combat,
+                                format!(
+                                    "Destroyed {} base!",
+                                    faction_short_name(player_idx)
+                                ),
+                            );
+                            let reason = format!("Base Destroyed by {}", attacker_name);
+                            self.eliminate_player(player_idx, &reason);
+                        } else {
+                            let prev = self.players[player_idx].last_base_hp_alert;
+                            let next_threshold = if pct <= 25 {
+                                25
+                            } else if pct <= 50 {
+                                50
+                            } else if pct <= 75 {
+                                75
+                            } else {
+                                100
+                            };
+                            if next_threshold < prev {
+                                self.players[player_idx].last_base_hp_alert = next_threshold;
+                                self.push_decision(
+                                    player_idx,
+                                    DecisionCategory::Combat,
+                                    format!(
+                                        "Base under attack by {}! HP {:.0}/{:.0} ({}%)",
+                                        attacker_name, hp, max_hp, pct
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                SimAction::BoardUnit {
+                    plane_idx,
+                    passenger_idx,
+                } => {
+                    if plane_idx < self.units.len()
+                        && passenger_idx < self.units.len()
+                        && self.units[plane_idx].alive
+                        && self.units[passenger_idx].alive
+                        && self.units[plane_idx].kind == UnitKind::Plane
+                        && self.units[plane_idx].cargo.len() < PLANE_CAPACITY
+                    {
+                        let p_kind = self.units[passenger_idx].kind;
+                        if p_kind != UnitKind::Plane
+                            && self.units[passenger_idx].owner == self.units[plane_idx].owner
+                        {
+                            let cargo_unit = CargoUnit {
+                                kind: p_kind,
+                                hp: self.units[passenger_idx].hp,
+                                max_hp: self.units[passenger_idx].max_hp,
+                                carrying: self.units[passenger_idx].carrying,
+                            };
+                            self.units[passenger_idx].alive = false;
+                            self.units[plane_idx].cargo.push(cargo_unit);
+                            let count = self.units[plane_idx].cargo.len();
+                            let owner = self.units[plane_idx].owner;
+                            let kind_label = match p_kind {
+                                UnitKind::Worker => "Worker",
+                                UnitKind::Soldier => "Soldier",
+                                UnitKind::Plane => "Plane",
+                            };
+                            let mission_label = match self.units[plane_idx].plane_state {
+                                PlaneState::Loading {
+                                    mission: PlaneMission::Assault,
+                                    ..
+                                } => "Assault",
+                                PlaneState::Loading {
+                                    mission: PlaneMission::Mining,
+                                    ..
+                                } => "Mining",
+                                _ => "Transit",
+                            };
+                            self.push_decision(
+                                owner,
+                                DecisionCategory::Transport,
+                                format!(
+                                    "Plane boarded {} ({}/{}) [{}]",
+                                    kind_label, count, PLANE_CAPACITY, mission_label
+                                ),
+                            );
+                        }
+                    }
+                }
+                SimAction::UnloadPlane {
+                    plane_idx,
+                    tx,
+                    ty,
+                    mission,
+                } => {
+                    if plane_idx < self.units.len() && self.units[plane_idx].alive {
+                        let owner = self.units[plane_idx].owner;
+                        let cargo = std::mem::take(&mut self.units[plane_idx].cargo);
+                        let mut dropped_w = 0usize;
+                        let mut dropped_s = 0usize;
+                        let drop_x = self.units[plane_idx].x;
+                        let drop_y = self.units[plane_idx].y;
+
+                        for c in cargo {
+                            let ox = (self.rng.next_f32() - 0.5) * 1.6;
+                            let oy = (self.rng.next_f32() - 0.5) * 1.6;
+                            let target = self
+                                .grid
+                                .find_nearest_passable(tx + ox, ty + oy, 5)
+                                .or_else(|| self.grid.find_nearest_passable(drop_x, drop_y, 5));
+                            if let Some((ux, uy)) = target {
+                                let mut u = Self::make_unit(
+                                    owner,
+                                    c.kind,
+                                    ux as f32 + 0.5,
+                                    uy as f32 + 0.5,
+                                    1.0,
+                                );
+                                u.max_hp = c.max_hp;
+                                u.hp = c.hp.min(c.max_hp);
+                                u.carrying = c.carrying;
+                                if c.kind == UnitKind::Worker {
+                                    u.worker_state = if c.carrying > 1.0 {
+                                        WorkerState::Returning
+                                    } else {
+                                        WorkerState::Seeking
+                                    };
+                                    dropped_w += 1;
+                                } else {
+                                    dropped_s += 1;
+                                }
+                                self.units.push(u);
+                            }
+                        }
+
+                        if dropped_w + dropped_s > 0 {
+                            self.effects.push(VisualEffect::Ring {
+                                x: tx,
+                                y: ty,
+                                max_radius: 1.8,
+                                color: self.players[owner].color,
+                                ttl: 0.45,
+                                max_ttl: 0.45,
+                            });
+                            let mission_label = match mission {
+                                PlaneMission::Assault => "Assault drop",
+                                PlaneMission::Mining => "Mining drop",
+                            };
+                            self.push_decision(
+                                owner,
+                                DecisionCategory::Transport,
+                                format!(
+                                    "{} at ({:.0},{:.0}): {}W {}S",
+                                    mission_label, tx, ty, dropped_w, dropped_s
+                                ),
+                            );
+                        }
+                    }
+                }
+                SimAction::LogDecision {
+                    player_idx,
+                    category,
+                    message,
+                } => {
+                    self.push_decision(player_idx, category, message);
+                }
+            }
+        }
+
+        if self.units.len() > 280 {
+            self.units.retain(|u| u.alive);
+        }
+
+        self.check_winner();
+    }
+
+    fn update_ai_production(&mut self, dt: f32) {
+        let (worker_counts, soldier_counts, plane_counts) = self.count_units();
+
+        let urgent_tribute = self.cycle_timer < 12.5;
+        let quota = self.cycle_quota;
+        let cycle = self.cycle_number;
+
+        for p_idx in 0..self.players.len() {
+            if !self.players[p_idx].alive {
+                continue;
+            }
+
+            self.players[p_idx].emergency_worker_cooldown =
+                (self.players[p_idx].emergency_worker_cooldown - dt).max(0.0);
+            self.players[p_idx].plane_rebuild_cooldown =
+                (self.players[p_idx].plane_rebuild_cooldown - dt).max(0.0);
+
+            if urgent_tribute && self.players[p_idx].urgent_logged_cycle != cycle {
+                self.players[p_idx].urgent_logged_cycle = cycle;
+                let res = self.players[p_idx].resources;
+                self.push_decision(
+                    p_idx,
+                    DecisionCategory::Tribute,
+                    format!(
+                        "Urgent reserve active for C{} (have {:.0}/{:.0})",
+                        cycle, res, quota
+                    ),
+                );
+            }
+
+            self.players[p_idx].build_cooldown -= dt;
+            if self.players[p_idx].build_cooldown > 0.0 {
+                continue;
+            }
+
+            let res = self.players[p_idx].resources;
+            let pers = self.players[p_idx].personality;
+            let workers = worker_counts[p_idx];
+            let soldiers = soldier_counts[p_idx];
+            let planes = plane_counts[p_idx];
+            let (bx, by) = self.players[p_idx].base_tile;
+            let base_x = bx as f32 + 0.5;
+            let base_y = by as f32 + 0.5;
+
+            let enemy_near_base = self.units.iter().any(|u| {
+                u.alive
+                    && u.owner != p_idx
+                    && u.kind == UnitKind::Soldier
+                    && self.players[u.owner].alive
+                    && ((u.x - base_x).powi(2) + (u.y - base_y).powi(2)).sqrt() < 7.5
+            });
+
+            let min_econ_workers = 3usize;
+            let can_build_soldiers = self.cycle_number >= 2;
+
+            let reserve = match pers {
+                AiPersonality::TributeHunter => {
+                    if workers < min_econ_workers {
+                        if self.cycle_timer < 10.0 {
+                            quota * 1.0
+                        } else {
+                            0.0
+                        }
+                    } else if self.cycle_timer < 19.0 {
+                        quota * 1.55
+                    } else {
+                        quota * 0.5
+                    }
+                }
+                _ => {
+                    if workers < 2 {
+                        0.0
+                    } else if urgent_tribute {
+                        quota * 1.05
+                    } else if self.cycle_timer < 20.0 {
+                        quota * 0.45
+                    } else {
+                        0.0
+                    }
+                }
+            };
+
+            let spendable = res - reserve;
+
+            let target_workers = match pers {
+                AiPersonality::Economic => 7,
+                AiPersonality::TributeHunter => 6,
+                AiPersonality::Balanced => 5,
+                AiPersonality::Aggressive => 4,
+            };
+
+            let target_planes = match pers {
+                AiPersonality::Aggressive => 2,
+                AiPersonality::Balanced => 2,
+                AiPersonality::Economic => 1,
+                AiPersonality::TributeHunter => 1,
+            };
+
+            let mut spawn_choice: Option<(UnitKind, f32, String)> = None;
+
+            if can_build_soldiers && enemy_near_base && soldiers == 0 && res >= SOLDIER_COST {
+                spawn_choice = Some((
+                    UnitKind::Soldier,
+                    SOLDIER_COST,
+                    format!("Emergency Defender (enemy at base, res={:.0})", res),
+                ));
+            } else if workers == 0
+                && res >= WORKER_COST
+                && self.players[p_idx].emergency_worker_cooldown <= 0.0
+            {
+                let cd = if enemy_near_base { 7.5 } else { 5.0 };
+                self.players[p_idx].emergency_worker_cooldown = cd;
+                spawn_choice = Some((
+                    UnitKind::Worker,
+                    WORKER_COST,
+                    format!(
+                        "Emergency Worker (0 workers, res={:.0}, cd={:.0}s)",
+                        res, cd
+                    ),
+                ));
+            } else if workers < min_econ_workers
+                && res >= WORKER_COST
+                && (self.cycle_timer >= 8.0 || workers < 2)
+                && !(can_build_soldiers && enemy_near_base && soldiers == 0)
+            {
+                spawn_choice = Some((
+                    UnitKind::Worker,
+                    WORKER_COST,
+                    format!(
+                        "Economy-first Worker (w={}/{}, res={:.0})",
+                        workers + 1,
+                        min_econ_workers,
+                        res
+                    ),
+                ));
+            } else if can_build_soldiers
+                && enemy_near_base
+                && spendable >= SOLDIER_COST
+                && soldiers < 18
+            {
+                spawn_choice = Some((
+                    UnitKind::Soldier,
+                    SOLDIER_COST,
+                    format!(
+                        "Defense Soldier (enemy at base, s={}, spend={:.0})",
+                        soldiers + 1,
+                        spendable
+                    ),
+                ));
+            } else if workers >= min_econ_workers
+                && workers < target_workers
+                && spendable >= WORKER_COST
+                && (!can_build_soldiers || workers <= soldiers + 1)
+            {
+                spawn_choice = Some((
+                    UnitKind::Worker,
+                    WORKER_COST,
+                    format!(
+                        "Built Worker (w={}/{}, spend={:.0}, resv={:.0})",
+                        workers + 1,
+                        target_workers,
+                        spendable,
+                        reserve
+                    ),
+                ));
+            } else if can_build_soldiers
+                && workers >= min_econ_workers
+                && planes < target_planes
+                && soldiers >= 2
+                && self.players[p_idx].plane_rebuild_cooldown <= 0.0
+                && spendable >= PLANE_COST
+            {
+                spawn_choice = Some((
+                    UnitKind::Plane,
+                    PLANE_COST,
+                    format!(
+                        "Built Plane (p={}/{}, spend={:.0}, resv={:.0})",
+                        planes + 1,
+                        target_planes,
+                        spendable,
+                        reserve
+                    ),
+                ));
+            } else if can_build_soldiers
+                && workers >= min_econ_workers
+                && spendable >= SOLDIER_COST
+                && soldiers < 18
+            {
+                spawn_choice = Some((
+                    UnitKind::Soldier,
+                    SOLDIER_COST,
+                    format!(
+                        "Built Soldier (s={}, spend={:.0}, resv={:.0})",
+                        soldiers + 1,
+                        spendable,
+                        reserve
+                    ),
+                ));
+            } else if workers >= min_econ_workers
+                && spendable >= WORKER_COST
+                && workers < target_workers + 2
+            {
+                spawn_choice = Some((
+                    UnitKind::Worker,
+                    WORKER_COST,
+                    format!(
+                        "Built extra Worker (w={}, spend={:.0})",
+                        workers + 1,
+                        spendable
+                    ),
+                ));
+            }
+
+            if let Some((kind, cost, reason)) = spawn_choice {
+                self.players[p_idx].resources -= cost;
+                self.players[p_idx].build_cooldown = if kind == UnitKind::Plane { 2.6 } else { 1.9 };
+                let ox = (self.rng.next_f32() - 0.5) * 0.8;
+                let oy = (self.rng.next_f32() - 0.5) * 0.8;
+                let hp_mult = self.players[p_idx].hp_mult;
+                self.units.push(Self::make_unit(
+                    p_idx,
+                    kind,
+                    (bx as f32 + 0.5 + ox).clamp(0.5, self.grid.width as f32 - 0.5),
+                    (by as f32 + 0.5 + oy).clamp(0.5, self.grid.height as f32 - 0.5),
+                    hp_mult,
+                ));
+                self.push_decision(p_idx, DecisionCategory::Production, reason);
+            }
+        }
+    }
+
+    fn find_best_resource_tile(
+        &self,
+        owner: usize,
+        exclude_idx: usize,
+        ux: f32,
+        uy: f32,
+    ) -> Option<(usize, usize)> {
+        let total = self.grid.width * self.grid.height;
+        let mut assigned = vec![0u8; total];
+        for (j, u) in self.units.iter().enumerate() {
+            if j == exclude_idx || !u.alive || u.owner != owner || u.kind != UnitKind::Worker {
+                continue;
+            }
+            if let WorkerState::Mining(tx, ty) = u.worker_state {
+                let idx = self.grid.idx(tx, ty);
+                assigned[idx] = assigned[idx].saturating_add(1);
+            }
+        }
+
+        let mut best_free: Option<(usize, usize)> = None;
+        let mut best_free_score = f32::NEG_INFINITY;
+        let mut best_any: Option<(usize, usize)> = None;
+        let mut best_any_score = f32::NEG_INFINITY;
+
+        for y in 0..self.grid.height {
+            for x in 0..self.grid.width {
+                let idx = self.grid.idx(x, y);
+                if self.grid.rocks[idx] {
+                    continue;
+                }
+                let res = self.grid.resources[idx];
+                if res < 5.0 {
+                    continue;
+                }
+                let dx = (x as f32 + 0.5) - ux;
+                let dy = (y as f32 + 0.5) - uy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let count = assigned[idx];
+                let base_score = res * 0.35 - dist * 2.1;
+
+                if count == 0 && base_score > best_free_score {
+                    best_free_score = base_score;
+                    best_free = Some((x, y));
+                }
+
+                if count < 2 {
+                    let crowded_score = base_score - (count as f32) * 40.0;
+                    if crowded_score > best_any_score {
+                        best_any_score = crowded_score;
+                        best_any = Some((x, y));
+                    }
+                }
+            }
+        }
+
+        best_free.or(best_any)
+    }
+
+    fn find_distant_rich_tile(&self, bx: f32, by: f32) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        let mut best_score = f32::NEG_INFINITY;
+        let min_edge = 2usize;
+
+        for y in min_edge..self.grid.height.saturating_sub(min_edge) {
+            for x in min_edge..self.grid.width.saturating_sub(min_edge) {
+                let idx = self.grid.idx(x, y);
+                if self.grid.rocks[idx] {
+                    continue;
+                }
+                let res = self.grid.resources[idx];
+                if res < 65.0 {
+                    continue;
+                }
+                let dx = (x as f32 + 0.5) - bx;
+                let dy = (y as f32 + 0.5) - by;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < 10.0 {
+                    continue;
+                }
+                let score = res * 0.6 - dist * 1.4;
+                if score > best_score {
+                    best_score = score;
+                    best = Some((x, y));
+                }
+            }
+        }
+        best
+    }
+
+    fn move_unit_along_path(&mut self, i: usize, speed: f32, dt: f32) {
+        if let Some(&(nx, ny)) = self.units[i].path.last() {
+            let tx = nx as f32 + 0.5;
+            let ty = ny as f32 + 0.5;
+            let dx = tx - self.units[i].x;
+            let dy = ty - self.units[i].y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > 0.001 {
+                self.units[i].heading = dy.atan2(dx);
+            }
+            let step = speed * dt;
+            if dist <= step || dist < 0.08 {
+                self.units[i].x = tx;
+                self.units[i].y = ty;
+                self.units[i].path.pop();
+            } else {
+                self.units[i].x += (dx / dist) * step;
+                self.units[i].y += (dy / dist) * step;
+            }
+        }
+    }
+
+    fn fly_towards(&mut self, i: usize, tx: f32, ty: f32, speed: f32, dt: f32) -> f32 {
+        let dx = tx - self.units[i].x;
+        let dy = ty - self.units[i].y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > 0.01 {
+            self.units[i].heading = dy.atan2(dx);
+            let step = (speed * dt).min(dist);
+            self.units[i].x += (dx / dist) * step;
+            self.units[i].y += (dy / dist) * step;
+        }
+        dist
+    }
+
+    fn update_worker(&mut self, i: usize, dt: f32, actions: &mut Vec<SimAction>) {
+        let owner = self.units[i].owner;
+        let base_tile = self.players[owner].base_tile;
+        let speed = 3.5 * self.players[owner].speed_mult;
+        let mining_rate = 13.0 * self.players[owner].mining_mult;
+        let max_carry = 22.0 * self.players[owner].carry_mult;
+
+        self.units[i].repath_timer -= dt;
+        self.units[i].decision_cooldown = (self.units[i].decision_cooldown - dt).max(0.0);
+        let wx = self.units[i].x;
+        let wy = self.units[i].y;
+        let base_x = base_tile.0 as f32 + 0.5;
+        let base_y = base_tile.1 as f32 + 0.5;
+        let dist_home = ((wx - base_x).powi(2) + (wy - base_y).powi(2)).sqrt();
+
+        if self.units[i].worker_state != WorkerState::Returning && dist_home > 2.2 {
+            let threat = self.units.iter().find(|u| {
+                u.alive
+                    && u.owner != owner
+                    && u.kind == UnitKind::Soldier
+                    && self.players[u.owner].alive
+                    && ((u.x - wx).powi(2) + (u.y - wy).powi(2)).sqrt() < 4.2
+            });
+            if let Some(enemy) = threat {
+                let enemy_owner = enemy.owner;
+                self.units[i].worker_state = WorkerState::Returning;
+                self.units[i].path.clear();
+                if self.units[i].decision_cooldown <= 0.0 {
+                    self.units[i].decision_cooldown = 6.0;
+                    actions.push(SimAction::LogDecision {
+                        player_idx: owner,
+                        category: DecisionCategory::Mining,
+                        message: format!(
+                            "Worker retreating from {} soldier",
+                            faction_short_name(enemy_owner)
+                        ),
+                    });
+                }
+            }
+        }
+
+        let cur_tile = (
+            (wx as usize).min(self.grid.width - 1),
+            (wy as usize).min(self.grid.height - 1),
+        );
+
+        match self.units[i].worker_state {
+            WorkerState::Seeking => {
+                if let Some(target) = self.find_best_resource_tile(owner, i, wx, wy) {
+                    if let Some(path) = self.grid.find_path(cur_tile, target) {
+                        let res = self.grid.resources[self.grid.idx(target.0, target.1)];
+                        self.units[i].path = path;
+                        self.units[i].worker_state = WorkerState::Mining(target.0, target.1);
+                        if self.units[i].decision_cooldown <= 0.0 {
+                            self.units[i].decision_cooldown = 8.0;
+                            actions.push(SimAction::LogDecision {
+                                player_idx: owner,
+                                category: DecisionCategory::Mining,
+                                message: format!(
+                                    "Worker -> tile ({},{}) res={:.0}",
+                                    target.0, target.1, res
+                                ),
+                            });
+                        }
+                    }
+                } else if self.units[i].carrying > 0.5 {
+                    self.units[i].worker_state = WorkerState::Returning;
+                    self.units[i].path.clear();
+                }
+            }
+            WorkerState::Mining(tx, ty) => {
+                let idx = self.grid.idx(tx, ty);
+                if self.grid.resources[idx] <= 0.2 {
+                    if self.units[i].carrying > 2.0 {
+                        self.units[i].worker_state = WorkerState::Returning;
+                        self.units[i].path.clear();
+                    } else {
+                        self.units[i].worker_state = WorkerState::Seeking;
+                        self.units[i].path.clear();
+                    }
+                    return;
+                }
+
+                let dx = (tx as f32 + 0.5) - self.units[i].x;
+                let dy = (ty as f32 + 0.5) - self.units[i].y;
+                let dist = (dx * dx + dy * dy).sqrt();
+
+                if dist < 0.65 {
+                    let space = (max_carry - self.units[i].carrying).max(0.0);
+                    let mined = (mining_rate * dt)
+                        .min(self.grid.resources[idx])
+                        .min(space);
+                    self.grid.resources[idx] -= mined;
+                    self.units[i].carrying += mined;
+
+                    if self.units[i].carrying >= max_carry - 0.1 || self.grid.resources[idx] <= 0.2
+                    {
+                        self.units[i].worker_state = WorkerState::Returning;
+                        self.units[i].path.clear();
+                    }
+                } else {
+                    if self.units[i].path.is_empty() && self.units[i].repath_timer <= 0.0 {
+                        self.units[i].repath_timer = 0.7;
+                        if let Some(path) = self.grid.find_path(cur_tile, (tx, ty)) {
+                            self.units[i].path = path;
+                        } else {
+                            self.units[i].worker_state = WorkerState::Seeking;
+                        }
+                    }
+                    self.move_unit_along_path(i, speed, dt);
+                }
+            }
+            WorkerState::Returning => {
+                let bx = base_tile.0 as f32 + 0.5;
+                let by = base_tile.1 as f32 + 0.5;
+                let dx = bx - self.units[i].x;
+                let dy = by - self.units[i].y;
+                let dist = (dx * dx + dy * dy).sqrt();
+
+                if dist < 1.15 {
+                    let amount = self.units[i].carrying;
+                    self.units[i].carrying = 0.0;
+                    if amount > 0.0 {
+                        actions.push(SimAction::Deposit {
+                            player_idx: owner,
+                            amount,
+                        });
+                    }
+                    self.units[i].worker_state = WorkerState::Seeking;
+                    self.units[i].path.clear();
+                } else {
+                    if self.units[i].path.is_empty() && self.units[i].repath_timer <= 0.0 {
+                        self.units[i].repath_timer = 0.7;
+                        if let Some(path) = self.grid.find_path(cur_tile, base_tile) {
+                            self.units[i].path = path;
+                        }
+                    }
+                    self.move_unit_along_path(i, speed, dt);
+                }
+            }
+        }
+    }
+
+    fn update_soldier(&mut self, i: usize, dt: f32, actions: &mut Vec<SimAction>) {
+        let owner = self.units[i].owner;
+        let ux = self.units[i].x;
+        let uy = self.units[i].y;
+        let own_base = self.players[owner].base_tile;
+        let speed = 3.0 * self.players[owner].speed_mult;
+        let dmg = 15.0 * self.players[owner].dmg_mult;
+        let attack_range = if self.players[owner]
+            .rewards
+            .contains(&RewardKind::PlasmaRifles)
+        {
+            2.4
+        } else {
+            1.8
+        };
+
+        self.units[i].attack_cooldown = (self.units[i].attack_cooldown - dt).max(0.0);
+        self.units[i].repath_timer -= dt;
+        self.units[i].decision_cooldown = (self.units[i].decision_cooldown - dt).max(0.0);
+
+        let mut best_unit: Option<(usize, f32, bool)> = None;
+        for (j, other) in self.units.iter().enumerate() {
+            if !other.alive || other.owner == owner || !self.players[other.owner].alive {
+                continue;
+            }
+            let d = ((other.x - ux).powi(2) + (other.y - uy).powi(2)).sqrt();
+            let d_to_own_base = ((other.x - (own_base.0 as f32 + 0.5)).powi(2)
+                + (other.y - (own_base.1 as f32 + 0.5)).powi(2))
+            .sqrt();
+
+            let defending = d_to_own_base < 6.5;
+            let effective_d = if defending {
+                d * 0.45
+            } else if other.kind == UnitKind::Plane {
+                d * 1.15
+            } else {
+                d
+            };
+
+            if d < 12.0 || defending {
+                if best_unit.map_or(true, |(_, bd, _)| effective_d < bd) {
+                    best_unit = Some((j, effective_d, defending));
+                }
+            }
+        }
+
+        let mut best_base: Option<(usize, f32)> = None;
+        for p in &self.players {
+            if !p.alive || p.id == owner {
+                continue;
+            }
+            let bx = p.base_tile.0 as f32 + 0.5;
+            let by = p.base_tile.1 as f32 + 0.5;
+            let d = ((bx - ux).powi(2) + (by - uy).powi(2)).sqrt();
+            if best_base.map_or(true, |(_, bd)| d < bd) {
+                best_base = Some((p.id, d));
+            }
+        }
+
+        let mut move_goal: Option<(usize, usize)> = None;
+
+        if let Some((target_u, _, defending)) = best_unit {
+            let tag = if defending { 1 } else { 2 };
+            let tx = self.units[target_u].x;
+            let ty = self.units[target_u].y;
+            let target_owner = self.units[target_u].owner;
+            let target_kind = self.units[target_u].kind;
+            let dist = ((tx - ux).powi(2) + (ty - uy).powi(2)).sqrt();
+
+            if (self.units[i].last_target_tag != tag || self.units[i].decision_cooldown <= 0.0)
+                && self.units[i].decision_cooldown <= 0.0
+            {
+                self.units[i].last_target_tag = tag;
+                self.units[i].decision_cooldown = 7.0;
+                let tname = match target_kind {
+                    UnitKind::Worker => "Worker",
+                    UnitKind::Soldier => "Soldier",
+                    UnitKind::Plane => "Plane",
+                };
+                let verb = if defending { "Defending vs" } else { "Engaging" };
+                actions.push(SimAction::LogDecision {
+                    player_idx: owner,
+                    category: DecisionCategory::Combat,
+                    message: format!(
+                        "{} {} {} (d={:.1})",
+                        verb,
+                        faction_short_name(target_owner),
+                        tname,
+                        dist
+                    ),
+                });
+            }
+
+            let effective_range = if target_kind == UnitKind::Plane {
+                attack_range + 0.65
+            } else {
+                attack_range
+            };
+
+            if dist <= effective_range {
+                if self.units[i].attack_cooldown <= 0.0 {
+                    self.units[i].attack_cooldown = 0.72;
+                    actions.push(SimAction::DamageUnit {
+                        target_idx: target_u,
+                        dmg,
+                    });
+                    actions.push(SimAction::SpawnLaser {
+                        x1: ux,
+                        y1: uy,
+                        x2: tx,
+                        y2: ty,
+                        color: self.players[owner].color,
+                    });
+                }
+                return;
+            } else {
+                move_goal = Some((
+                    (tx as usize).min(self.grid.width - 1),
+                    (ty as usize).min(self.grid.height - 1),
+                ));
+            }
+        } else if let Some((target_p, dist)) = best_base {
+            let (bx, by) = self.players[target_p].base_tile;
+            let own_workers = self
+                .units
+                .iter()
+                .filter(|u| u.alive && u.owner == owner && u.kind == UnitKind::Worker)
+                .count();
+            let hold_for_econ = self.sim_time < 12.0 || own_workers < 2;
+
+            if hold_for_econ {
+                let d_home = ((own_base.0 as f32 + 0.5 - ux).powi(2)
+                    + (own_base.1 as f32 + 0.5 - uy).powi(2))
+                .sqrt();
+                if d_home > 3.2 {
+                    move_goal = Some(own_base);
+                }
+            } else {
+                if dist <= attack_range + 0.45 {
+                    if self.units[i].decision_cooldown <= 0.0 {
+                        self.units[i].decision_cooldown = 6.5;
+                        actions.push(SimAction::LogDecision {
+                            player_idx: owner,
+                            category: DecisionCategory::Combat,
+                            message: format!(
+                                "Attacking {} base (HP {:.0}/{:.0})",
+                                faction_short_name(target_p),
+                                self.players[target_p].base_hp,
+                                self.players[target_p].base_max_hp
+                            ),
+                        });
+                    }
+                    if self.units[i].attack_cooldown <= 0.0 {
+                        self.units[i].attack_cooldown = 0.72;
+                        actions.push(SimAction::DamageBase {
+                            player_idx: target_p,
+                            attacker_idx: owner,
+                            dmg,
+                        });
+                        actions.push(SimAction::SpawnLaser {
+                            x1: ux,
+                            y1: uy,
+                            x2: bx as f32 + 0.5,
+                            y2: by as f32 + 0.5,
+                            color: self.players[owner].color,
+                        });
+                    }
+                    return;
+                } else {
+                    if self.units[i].last_target_tag != 3 && self.units[i].decision_cooldown <= 0.0
+                    {
+                        self.units[i].last_target_tag = 3;
+                        self.units[i].decision_cooldown = 8.5;
+                        actions.push(SimAction::LogDecision {
+                            player_idx: owner,
+                            category: DecisionCategory::Combat,
+                            message: format!(
+                                "Assaulting {} base (d={:.1}, HP {:.0}/{:.0})",
+                                faction_short_name(target_p),
+                                dist,
+                                self.players[target_p].base_hp,
+                                self.players[target_p].base_max_hp
+                            ),
+                        });
+                    }
+                    move_goal = Some((bx, by));
+                }
+            }
+        }
+
+        if let Some(goal) = move_goal {
+            let cur_tile = (
+                (ux as usize).min(self.grid.width - 1),
+                (uy as usize).min(self.grid.height - 1),
+            );
+            if self.units[i].path.is_empty() || self.units[i].repath_timer <= 0.0 {
+                self.units[i].repath_timer = 0.65;
+                if let Some(path) = self.grid.find_path(cur_tile, goal) {
+                    self.units[i].path = path;
+                }
+            }
+            self.move_unit_along_path(i, speed, dt);
+        }
+    }
+
+    fn update_plane(&mut self, i: usize, dt: f32, actions: &mut Vec<SimAction>) {
+        let owner = self.units[i].owner;
+        let ux = self.units[i].x;
+        let uy = self.units[i].y;
+        let own_base = self.players[owner].base_tile;
+        let base_x = own_base.0 as f32 + 0.5;
+        let base_y = own_base.1 as f32 + 0.5;
+        let speed = 6.2 * self.players[owner].speed_mult;
+        self.units[i].decision_cooldown = (self.units[i].decision_cooldown - dt).max(0.0);
+
+        match self.units[i].plane_state {
+            PlaneState::Idle => {
+                let mut near_soldiers = 0usize;
+                let mut near_workers = 0usize;
+                let mut total_workers = 0usize;
+                for (j, other) in self.units.iter().enumerate() {
+                    if j == i || !other.alive || other.owner != owner {
+                        continue;
+                    }
+                    if other.kind == UnitKind::Worker {
+                        total_workers += 1;
+                    }
+                    let d = ((other.x - base_x).powi(2) + (other.y - base_y).powi(2)).sqrt();
+                    if d < 11.0 {
+                        match other.kind {
+                            UnitKind::Soldier => near_soldiers += 1,
+                            UnitKind::Worker => near_workers += 1,
+                            UnitKind::Plane => {}
+                        }
+                    }
+                }
+
+                let mut closest_enemy: Option<(usize, f32)> = None;
+                for p in &self.players {
+                    if !p.alive || p.id == owner {
+                        continue;
+                    }
+                    let bx = p.base_tile.0 as f32 + 0.5;
+                    let by = p.base_tile.1 as f32 + 0.5;
+                    let d = ((bx - base_x).powi(2) + (by - base_y).powi(2)).sqrt();
+                    if closest_enemy.map_or(true, |(_, bd)| d < bd) {
+                        closest_enemy = Some((p.id, d));
+                    }
+                }
+
+                let prefer_assault = near_soldiers >= 2
+                    && (self.players[owner].personality == AiPersonality::Aggressive
+                        || near_soldiers >= near_workers);
+
+                if prefer_assault {
+                    if let Some((enemy_id, enemy_dist)) = closest_enemy {
+                        if enemy_dist >= 9.0 {
+                            let (ebx, eby) = self.players[enemy_id].base_tile;
+                            let dx = ebx as f32 + 0.5 - base_x;
+                            let dy = eby as f32 + 0.5 - base_y;
+                            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                            let drop_x = (ebx as f32 + 0.5) - (dx / len) * 4.2;
+                            let drop_y = (eby as f32 + 0.5) - (dy / len) * 4.2;
+                            self.units[i].plane_state = PlaneState::Loading {
+                                mission: PlaneMission::Assault,
+                                target_x: drop_x.clamp(2.0, self.grid.width as f32 - 2.0),
+                                target_y: drop_y.clamp(2.0, self.grid.height as f32 - 2.0),
+                                wait_timer: 9.0,
+                            };
+                            if self.units[i].decision_cooldown <= 0.0 {
+                                self.units[i].decision_cooldown = 5.0;
+                                actions.push(SimAction::LogDecision {
+                                    player_idx: owner,
+                                    category: DecisionCategory::Transport,
+                                    message: format!(
+                                        "Plane queued Assault airlift -> {}",
+                                        faction_short_name(enemy_id)
+                                    ),
+                                });
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                if total_workers >= 3 && near_workers >= 2 {
+                    if let Some((rx, ry)) = self.find_distant_rich_tile(base_x, base_y) {
+                        let drop_x = rx as f32 + 0.5;
+                        let drop_y = ry as f32 + 0.5;
+                        self.units[i].plane_state = PlaneState::Loading {
+                            mission: PlaneMission::Mining,
+                            target_x: drop_x,
+                            target_y: drop_y,
+                            wait_timer: 8.5,
+                        };
+                        if self.units[i].decision_cooldown <= 0.0 {
+                            self.units[i].decision_cooldown = 5.0;
+                            actions.push(SimAction::LogDecision {
+                                player_idx: owner,
+                                category: DecisionCategory::Transport,
+                                message: format!("Plane queued Mining shuttle -> ({},{})", rx, ry),
+                            });
+                        }
+                        return;
+                    }
+                }
+
+                let dist_home = ((ux - base_x).powi(2) + (uy - base_y).powi(2)).sqrt();
+                if dist_home > 2.5 {
+                    self.units[i].plane_state = PlaneState::Returning;
+                }
+            }
+            PlaneState::Loading {
+                mission,
+                target_x,
+                target_y,
+                wait_timer,
+            } => {
+                let new_timer = wait_timer - dt;
+                let cargo_len = self.units[i].cargo.len();
+
+                if cargo_len >= PLANE_CAPACITY {
+                    self.units[i].plane_state = PlaneState::InTransit {
+                        mission,
+                        target_x,
+                        target_y,
+                    };
+                    actions.push(SimAction::LogDecision {
+                        player_idx: owner,
+                        category: DecisionCategory::Transport,
+                        message: format!(
+                            "Plane full ({}/{}), launching to ({:.0},{:.0})",
+                            cargo_len, PLANE_CAPACITY, target_x, target_y
+                        ),
+                    });
+                    return;
+                }
+
+                let mut candidate: Option<(usize, f32)> = None;
+                for (j, other) in self.units.iter().enumerate() {
+                    if j == i || !other.alive || other.owner != owner {
+                        continue;
+                    }
+                    let matches = match (mission, other.kind) {
+                        (PlaneMission::Assault, UnitKind::Soldier) => true,
+                        (PlaneMission::Mining, UnitKind::Worker) => true,
+                        _ => false,
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    if other.kind == UnitKind::Worker && other.carrying > 12.0 {
+                        continue;
+                    }
+                    let d_plane = ((other.x - ux).powi(2) + (other.y - uy).powi(2)).sqrt();
+                    let d_target =
+                        ((other.x - target_x).powi(2) + (other.y - target_y).powi(2)).sqrt();
+                    if d_plane < 12.0 && d_target > 6.5 {
+                        if candidate.map_or(true, |(_, bd)| d_plane < bd) {
+                            candidate = Some((j, d_plane));
+                        }
+                    }
+                }
+
+                if let Some((cand_idx, d_plane)) = candidate {
+                    let cx = self.units[cand_idx].x;
+                    let cy = self.units[cand_idx].y;
+                    self.fly_towards(i, cx, cy, speed, dt);
+                    if d_plane <= 1.25 {
+                        actions.push(SimAction::BoardUnit {
+                            plane_idx: i,
+                            passenger_idx: cand_idx,
+                        });
+                    }
+                    self.units[i].plane_state = PlaneState::Loading {
+                        mission,
+                        target_x,
+                        target_y,
+                        wait_timer: new_timer,
+                    };
+                } else if cargo_len >= 2 {
+                    self.units[i].plane_state = PlaneState::InTransit {
+                        mission,
+                        target_x,
+                        target_y,
+                    };
+                    actions.push(SimAction::LogDecision {
+                        player_idx: owner,
+                        category: DecisionCategory::Transport,
+                        message: format!(
+                            "Plane launching with {}/{} -> ({:.0},{:.0})",
+                            cargo_len, PLANE_CAPACITY, target_x, target_y
+                        ),
+                    });
+                } else if cargo_len == 1 && mission == PlaneMission::Assault && new_timer <= 0.0 {
+                    self.units[i].plane_state = PlaneState::InTransit {
+                        mission,
+                        target_x,
+                        target_y,
+                    };
+                    actions.push(SimAction::LogDecision {
+                        player_idx: owner,
+                        category: DecisionCategory::Transport,
+                        message: format!(
+                            "Plane urgent Assault 1/{} -> ({:.0},{:.0})",
+                            PLANE_CAPACITY, target_x, target_y
+                        ),
+                    });
+                } else if new_timer <= 0.0 {
+                    if cargo_len > 0 {
+                        actions.push(SimAction::UnloadPlane {
+                            plane_idx: i,
+                            tx: base_x,
+                            ty: base_y,
+                            mission,
+                        });
+                        actions.push(SimAction::LogDecision {
+                            player_idx: owner,
+                            category: DecisionCategory::Transport,
+                            message: format!(
+                                "Plane aborted {:?} ({}/{}), unloaded at base",
+                                mission, cargo_len, PLANE_CAPACITY
+                            ),
+                        });
+                    }
+                    self.units[i].plane_state = PlaneState::Idle;
+                } else {
+                    self.fly_towards(i, base_x, base_y, speed * 0.7, dt);
+                    self.units[i].plane_state = PlaneState::Loading {
+                        mission,
+                        target_x,
+                        target_y,
+                        wait_timer: new_timer,
+                    };
+                }
+            }
+            PlaneState::InTransit {
+                mission,
+                target_x,
+                target_y,
+            } => {
+                if self.units[i].hp < self.units[i].max_hp * 0.30 {
+                    if !self.units[i].cargo.is_empty() {
+                        actions.push(SimAction::UnloadPlane {
+                            plane_idx: i,
+                            tx: ux,
+                            ty: uy,
+                            mission,
+                        });
+                        actions.push(SimAction::LogDecision {
+                            player_idx: owner,
+                            category: DecisionCategory::Transport,
+                            message: "Plane low HP, emergency drop & retreat".to_string(),
+                        });
+                    }
+                    self.units[i].plane_state = PlaneState::Returning;
+                    return;
+                }
+                let dist = self.fly_towards(i, target_x, target_y, speed, dt);
+                if dist < 1.0 {
+                    actions.push(SimAction::UnloadPlane {
+                        plane_idx: i,
+                        tx: target_x,
+                        ty: target_y,
+                        mission,
+                    });
+                    self.units[i].plane_state = PlaneState::Returning;
+                }
+            }
+            PlaneState::Returning => {
+                let dist = self.fly_towards(i, base_x, base_y, speed, dt);
+                if dist < 2.2 {
+                    self.units[i].plane_state = PlaneState::Idle;
+                }
+            }
+        }
+    }
+
+    fn resolve_cycle(&mut self) {
+        let cycle = self.cycle_number;
+        let quota = self.cycle_quota;
+        let bonus_min = (quota * 0.5).max(40.0);
+
+        self.push_log(
+            format!("=== CYCLE {} TRIBUTE (Quota: {:.0}) ===", cycle, quota),
+            Color::from_rgba(255, 225, 110, 255),
+        );
+
+        let mut to_eliminate = Vec::new();
+        let mut to_reward: Vec<(usize, f32)> = Vec::new();
+
+        for p_idx in 0..self.players.len() {
+            if !self.players[p_idx].alive {
+                continue;
+            }
+
+            if self.players[p_idx].resources < quota {
+                let have = self.players[p_idx].resources;
+                self.push_decision(
+                    p_idx,
+                    DecisionCategory::Tribute,
+                    format!("Missed C{} quota ({:.0}/{:.0}) -> ELIMINATED", cycle, have, quota),
+                );
+                to_eliminate.push((p_idx, have));
+            } else {
+                self.players[p_idx].resources -= quota;
+                self.players[p_idx].total_tribute_sent += quota;
+
+                let surplus = self.players[p_idx].resources;
+                let threshold = match self.players[p_idx].personality {
+                    AiPersonality::TributeHunter => bonus_min,
+                    AiPersonality::Economic => bonus_min + 20.0,
+                    AiPersonality::Balanced => bonus_min + 35.0,
+                    AiPersonality::Aggressive => bonus_min + 55.0,
+                };
+
+                if surplus >= threshold {
+                    self.players[p_idx].resources -= bonus_min;
+                    self.players[p_idx].total_tribute_sent += bonus_min;
+                    self.push_decision(
+                        p_idx,
+                        DecisionCategory::Tribute,
+                        format!(
+                            "Paid C{} quota {:.0} + bonus {:.0} (surplus {:.0})",
+                            cycle, quota, bonus_min, surplus
+                        ),
+                    );
+                    to_reward.push((p_idx, bonus_min));
+                } else {
+                    self.push_decision(
+                        p_idx,
+                        DecisionCategory::Tribute,
+                        format!(
+                            "Paid C{} quota {:.0}, skipped bonus ({:.0}<{:.0})",
+                            cycle, quota, surplus, threshold
+                        ),
+                    );
+                }
+            }
+        }
+
+        for (p_idx, had) in to_eliminate {
+            let reason = format!("Missed C{} Quota ({:.0}/{:.0})", cycle, had, quota);
+            self.eliminate_player(p_idx, &reason);
+        }
+
+        for (p_idx, extra_sent) in to_reward {
+            self.grant_unique_reward(p_idx, extra_sent);
+        }
+
+        self.cycle_number += 1;
+        self.cycle_timer = self.cycle_duration;
+        self.cycle_quota += self.cycle_quota_step;
+
+        self.check_winner();
+    }
+
+    fn grant_unique_reward(&mut self, p_idx: usize, extra_sent: f32) {
+        let (w_counts, _, _) = self.count_units();
+        let has_workers = w_counts[p_idx] > 0;
+        let all = RewardKind::all();
+        let unowned: Vec<RewardKind> = all
+            .iter()
+            .copied()
+            .filter(|r| {
+                !self.players[p_idx].rewards.contains(r)
+                    && (has_workers || *r != RewardKind::TerraEnricher)
+            })
+            .collect();
+
+        let reward = if !unowned.is_empty() {
+            unowned[self.rng.range_usize(0, unowned.len())]
+        } else if !has_workers || self.rng.next_f32() < 0.5 {
+            RewardKind::OrbitalDrop
+        } else {
+            RewardKind::TerraEnricher
+        };
+
+        let (bx, by) = self.players[p_idx].base_tile;
+        let pname = self.players[p_idx].name.clone();
+
+        match reward {
+            RewardKind::HyperDrills => {
+                self.players[p_idx].mining_mult *= 1.45;
+                self.players[p_idx].carry_mult *= 1.5;
+            }
+            RewardKind::AegisArmor => {
+                self.players[p_idx].hp_mult *= 1.4;
+                self.players[p_idx].base_max_hp *= 1.4;
+                self.players[p_idx].base_hp =
+                    (self.players[p_idx].base_hp + self.players[p_idx].base_max_hp * 0.4)
+                        .min(self.players[p_idx].base_max_hp);
+                for u in &mut self.units {
+                    if u.alive && u.owner == p_idx {
+                        u.max_hp *= 1.4;
+                        u.hp = (u.hp + u.max_hp * 0.4).min(u.max_hp);
+                    }
+                }
+            }
+            RewardKind::PlasmaRifles => {
+                self.players[p_idx].dmg_mult *= 1.5;
+            }
+            RewardKind::IonThrusters => {
+                self.players[p_idx].speed_mult *= 1.35;
+            }
+            RewardKind::OrbitalDrop => {
+                let hm = self.players[p_idx].hp_mult;
+                for k in [UnitKind::Soldier, UnitKind::Soldier, UnitKind::Worker] {
+                    let ox = (self.rng.next_f32() - 0.5) * 1.4;
+                    let oy = (self.rng.next_f32() - 0.5) * 1.4;
+                    self.units.push(Self::make_unit(
+                        p_idx,
+                        k,
+                        (bx as f32 + 0.5 + ox).clamp(0.5, self.grid.width as f32 - 0.5),
+                        (by as f32 + 0.5 + oy).clamp(0.5, self.grid.height as f32 - 0.5),
+                        hm * 1.15,
+                    ));
+                }
+            }
+            RewardKind::TerraEnricher => {
+                for dy in -4..=4 {
+                    for dx in -4..=4 {
+                        let nx = bx as i32 + dx;
+                        let ny = by as i32 + dy;
+                        if nx >= 0
+                            && ny >= 0
+                            && (nx as usize) < self.grid.width
+                            && (ny as usize) < self.grid.height
+                        {
+                            let idx = self.grid.idx(nx as usize, ny as usize);
+                            if !self.grid.rocks[idx] {
+                                self.grid.resources[idx] = MAX_TILE_RESOURCE;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.players[p_idx].rewards.contains(&reward) {
+            self.players[p_idx].rewards.push(reward);
+        }
+
+        self.effects.push(VisualEffect::Ring {
+            x: bx as f32 + 0.5,
+            y: by as f32 + 0.5,
+            max_radius: 4.5,
+            color: GOLD,
+            ttl: 0.9,
+            max_ttl: 0.9,
+        });
+
+        self.push_log(
+            format!("{} sent +{:.0} extra -> [{}]", pname, extra_sent, reward.name()),
+            GOLD,
+        );
+        self.push_decision(
+            p_idx,
+            DecisionCategory::Tribute,
+            format!("Unlocked reward [{}]", reward.name()),
+        );
+    }
+
+    fn eliminate_player(&mut self, p_idx: usize, reason: &str) {
+        if !self.players[p_idx].alive {
+            return;
+        }
+        self.players[p_idx].alive = false;
+        self.players[p_idx].base_hp = 0.0;
+        self.players[p_idx].eliminated_reason = reason.to_string();
+
+        let (bx, by) = self.players[p_idx].base_tile;
+        let col = self.players[p_idx].color;
+        let name = self.players[p_idx].name.clone();
+
+        self.effects.push(VisualEffect::Ring {
+            x: bx as f32 + 0.5,
+            y: by as f32 + 0.5,
+            max_radius: 5.0,
+            color: col,
+            ttl: 1.0,
+            max_ttl: 1.0,
+        });
+
+        for u in &mut self.units {
+            if u.owner == p_idx && u.alive {
+                u.alive = false;
+            }
+        }
+
+        self.push_log(format!("{} ELIMINATED ({})", name, reason), col);
+    }
+
+    fn check_winner(&mut self) {
+        let alive: Vec<usize> = self
+            .players
+            .iter()
+            .filter(|p| p.alive)
+            .map(|p| p.id)
+            .collect();
+        if alive.len() == 1 {
+            let winner_name = self.players[alive[0]].name.clone();
+            self.winner = Some(format!("{} WINS THE ARENA!", winner_name));
+            self.push_log(
+                format!("VICTORY: {} is the last AI standing!", winner_name),
+                Color::from_rgba(120, 255, 140, 255),
+            );
+        } else if alive.is_empty() {
+            self.winner = Some("MUTUAL ANNIHILATION (DRAW)".to_string());
+            self.push_log(
+                "All AIs were eliminated simultaneously!".to_string(),
+                Color::from_rgba(255, 120, 120, 255),
+            );
+        }
+    }
+}

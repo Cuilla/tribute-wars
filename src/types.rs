@@ -1,0 +1,358 @@
+use macroquad::prelude::*;
+use std::cmp::Ordering;
+
+pub const MAX_TILE_RESOURCE: f32 = 100.0;
+pub const BASE_CYCLE_DURATION: f32 = 35.0;
+pub const WORKER_COST: f32 = 25.0;
+pub const SOLDIER_COST: f32 = 45.0;
+pub const PLANE_COST: f32 = 75.0;
+pub const PLANE_CAPACITY: usize = 3;
+pub const SIDEBAR_WIDTH: f32 = 330.0;
+
+pub fn quota_for_map(map_size: usize) -> (f32, f32) {
+    match map_size {
+        28 => (120.0, 80.0),
+        38 => (155.0, 105.0),
+        48 => (195.0, 135.0),
+        60 => (240.0, 170.0),
+        _ => {
+            let s = map_size as f32;
+            ((s * 3.8 + 14.0).round(), (s * 2.8).round())
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppScreen {
+    Menu,
+    Simulation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnitKind {
+    Worker,
+    Soldier,
+    Plane,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorkerState {
+    Seeking,
+    Mining(usize, usize),
+    Returning,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlaneMission {
+    Assault,
+    Mining,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PlaneState {
+    Idle,
+    Loading {
+        mission: PlaneMission,
+        target_x: f32,
+        target_y: f32,
+        wait_timer: f32,
+    },
+    InTransit {
+        mission: PlaneMission,
+        target_x: f32,
+        target_y: f32,
+    },
+    Returning,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CargoUnit {
+    pub kind: UnitKind,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub carrying: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AiPersonality {
+    Balanced,
+    Aggressive,
+    Economic,
+    TributeHunter,
+}
+
+impl AiPersonality {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AiPersonality::Balanced => "Balanced",
+            AiPersonality::Aggressive => "Aggressive",
+            AiPersonality::Economic => "Economic",
+            AiPersonality::TributeHunter => "Tribute Hunter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RewardKind {
+    HyperDrills,
+    AegisArmor,
+    PlasmaRifles,
+    OrbitalDrop,
+    TerraEnricher,
+    IonThrusters,
+}
+
+impl RewardKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            RewardKind::HyperDrills => "Hyper Drills",
+            RewardKind::AegisArmor => "Aegis Armor",
+            RewardKind::PlasmaRifles => "Plasma Rifles",
+            RewardKind::OrbitalDrop => "Orbital Drop",
+            RewardKind::TerraEnricher => "Terra-Enricher",
+            RewardKind::IonThrusters => "Ion Thrusters",
+        }
+    }
+
+    pub fn short_tag(&self) -> &'static str {
+        match self {
+            RewardKind::HyperDrills => "DRL",
+            RewardKind::AegisArmor => "ARM",
+            RewardKind::PlasmaRifles => "PLS",
+            RewardKind::OrbitalDrop => "DRP",
+            RewardKind::TerraEnricher => "TER",
+            RewardKind::IonThrusters => "THR",
+        }
+    }
+
+    pub fn all() -> [RewardKind; 6] {
+        [
+            RewardKind::HyperDrills,
+            RewardKind::AegisArmor,
+            RewardKind::PlasmaRifles,
+            RewardKind::OrbitalDrop,
+            RewardKind::TerraEnricher,
+            RewardKind::IonThrusters,
+        ]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DecisionCategory {
+    Production,
+    Tribute,
+    Combat,
+    Mining,
+    Transport,
+}
+
+impl DecisionCategory {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            DecisionCategory::Production => "PROD",
+            DecisionCategory::Tribute => "TRIB",
+            DecisionCategory::Combat => "CMBT",
+            DecisionCategory::Mining => "MINE",
+            DecisionCategory::Transport => "AIR",
+        }
+    }
+
+    pub fn color(&self) -> Color {
+        match self {
+            DecisionCategory::Production => Color::from_rgba(125, 200, 255, 255),
+            DecisionCategory::Tribute => GOLD,
+            DecisionCategory::Combat => Color::from_rgba(255, 120, 110, 255),
+            DecisionCategory::Mining => Color::from_rgba(120, 235, 155, 255),
+            DecisionCategory::Transport => Color::from_rgba(205, 150, 255, 255),
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "PROD" => Some(DecisionCategory::Production),
+            "TRIB" => Some(DecisionCategory::Tribute),
+            "CMBT" => Some(DecisionCategory::Combat),
+            "MINE" => Some(DecisionCategory::Mining),
+            "AIR" => Some(DecisionCategory::Transport),
+            _ => None,
+        }
+    }
+
+    pub fn all() -> [DecisionCategory; 5] {
+        [
+            DecisionCategory::Production,
+            DecisionCategory::Tribute,
+            DecisionCategory::Combat,
+            DecisionCategory::Mining,
+            DecisionCategory::Transport,
+        ]
+    }
+}
+
+pub struct AiDecisionEntry {
+    pub cycle: u32,
+    pub time_in_sim: f32,
+    pub player_id: usize,
+    pub player_name: String,
+    pub player_color: Color,
+    pub category: DecisionCategory,
+    pub message: String,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct AStarNode {
+    pub f_score: i32,
+    pub pos: usize,
+}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f_score
+            .cmp(&self.f_score)
+            .then_with(|| self.pos.cmp(&other.pos))
+    }
+}
+
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub struct Player {
+    pub id: usize,
+    pub name: String,
+    pub color: Color,
+    pub personality: AiPersonality,
+    pub alive: bool,
+    pub eliminated_reason: String,
+    pub base_tile: (usize, usize),
+    pub base_hp: f32,
+    pub base_max_hp: f32,
+    pub resources: f32,
+    pub total_mined: f32,
+    pub total_tribute_sent: f32,
+    pub build_cooldown: f32,
+    pub emergency_worker_cooldown: f32,
+    pub plane_rebuild_cooldown: f32,
+    pub urgent_logged_cycle: u32,
+    pub last_base_hp_alert: u8,
+    pub rewards: Vec<RewardKind>,
+    pub mining_mult: f32,
+    pub carry_mult: f32,
+    pub hp_mult: f32,
+    pub dmg_mult: f32,
+    pub speed_mult: f32,
+}
+
+pub struct Unit {
+    pub owner: usize,
+    pub kind: UnitKind,
+    pub alive: bool,
+    pub x: f32,
+    pub y: f32,
+    pub heading: f32,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub carrying: f32,
+    pub worker_state: WorkerState,
+    pub plane_state: PlaneState,
+    pub cargo: Vec<CargoUnit>,
+    pub path: Vec<(usize, usize)>,
+    pub repath_timer: f32,
+    pub attack_cooldown: f32,
+    pub decision_cooldown: f32,
+    pub last_target_tag: u8,
+}
+
+pub enum VisualEffect {
+    Laser {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: Color,
+        ttl: f32,
+        max_ttl: f32,
+    },
+    Ring {
+        x: f32,
+        y: f32,
+        max_radius: f32,
+        color: Color,
+        ttl: f32,
+        max_ttl: f32,
+    },
+}
+
+pub enum SimAction {
+    DamageUnit { target_idx: usize, dmg: f32 },
+    DamageBase {
+        player_idx: usize,
+        attacker_idx: usize,
+        dmg: f32,
+    },
+    Deposit { player_idx: usize, amount: f32 },
+    SpawnLaser { x1: f32, y1: f32, x2: f32, y2: f32, color: Color },
+    BoardUnit { plane_idx: usize, passenger_idx: usize },
+    UnloadPlane {
+        plane_idx: usize,
+        tx: f32,
+        ty: f32,
+        mission: PlaneMission,
+    },
+    LogDecision {
+        player_idx: usize,
+        category: DecisionCategory,
+        message: String,
+    },
+}
+
+pub struct GameConfig {
+    pub seed_input: String,
+    pub map_size: usize,
+    pub num_players: usize,
+}
+
+pub fn player_palette(idx: usize) -> Color {
+    let colors = [
+        Color::from_rgba(235, 77, 75, 255),
+        Color::from_rgba(52, 152, 219, 255),
+        Color::from_rgba(46, 204, 113, 255),
+        Color::from_rgba(241, 196, 15, 255),
+        Color::from_rgba(155, 89, 182, 255),
+        Color::from_rgba(230, 126, 34, 255),
+        Color::from_rgba(26, 188, 156, 255),
+        Color::from_rgba(253, 121, 168, 255),
+    ];
+    colors[idx % colors.len()]
+}
+
+pub fn faction_name(idx: usize) -> &'static str {
+    let names = [
+        "Crimson AI",
+        "Cobalt AI",
+        "Emerald AI",
+        "Solar AI",
+        "Amethyst AI",
+        "Ember AI",
+        "Teal AI",
+        "Nova AI",
+    ];
+    names[idx % names.len()]
+}
+
+pub fn faction_short_name(idx: usize) -> &'static str {
+    let names = [
+        "Crimson",
+        "Cobalt",
+        "Emerald",
+        "Solar",
+        "Amethyst",
+        "Ember",
+        "Teal",
+        "Nova",
+    ];
+    names[idx % names.len()]
+}

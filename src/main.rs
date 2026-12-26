@@ -1,0 +1,76 @@
+mod game;
+mod grid;
+mod log_window;
+mod render;
+mod rng;
+mod types;
+mod ui;
+
+use game::GameState;
+use macroquad::prelude::*;
+use types::{AppScreen, GameConfig};
+use ui::draw_setup_menu;
+
+fn game_window_conf() -> Conf {
+    Conf {
+        window_title: "Tribute Wars: AI Spectator Arena".to_string(),
+        window_width: 1280,
+        window_height: 820,
+        window_resizable: true,
+        ..Default::default()
+    }
+}
+
+fn log_window_conf() -> Conf {
+    Conf {
+        window_title: "Tribute Wars: AI Decision Log".to_string(),
+        window_width: 780,
+        window_height: 540,
+        window_resizable: true,
+        ..Default::default()
+    }
+}
+
+async fn run_game() {
+    let mut screen = AppScreen::Menu;
+    let mut cfg = GameConfig {
+        seed_input: "202607".to_string(),
+        map_size: 48,
+        num_players: 4,
+    };
+    let mut game: Option<GameState> = None;
+
+    loop {
+        match screen {
+            AppScreen::Menu => {
+                if let Some(new_game) = draw_setup_menu(&mut cfg) {
+                    game = Some(new_game);
+                    screen = AppScreen::Simulation;
+                }
+            }
+            AppScreen::Simulation => {
+                if let Some(ref mut g) = game {
+                    let dt = get_frame_time().min(0.05);
+                    g.update(dt);
+                    let back_to_menu = g.draw();
+                    if back_to_menu {
+                        game = None;
+                        screen = AppScreen::Menu;
+                    }
+                }
+            }
+        }
+
+        next_frame().await;
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--log-window" {
+        let ipc_path = args[2].clone();
+        macroquad::Window::from_config(log_window_conf(), log_window::run_log_window(ipc_path));
+    } else {
+        macroquad::Window::from_config(game_window_conf(), run_game());
+    }
+}
