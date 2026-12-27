@@ -40,18 +40,44 @@ impl LogWindowHandle {
         }
     }
 
-    pub fn reset(&mut self, seed: u64, map_size: usize, selected_factions: &[usize]) {
+    pub fn reset(
+        &mut self,
+        seed: u64,
+        map_size: usize,
+        selected_factions: &[usize],
+        participants: &[(String, Color)],
+    ) {
         self.writer = None;
         if let Ok(file) = File::create(&self.path) {
             let mut writer = BufWriter::new(file);
             let roster: Vec<String> = selected_factions.iter().map(|id| id.to_string()).collect();
+            let display: Vec<String> = participants
+                .iter()
+                .map(|(name, col)| {
+                    let clean: String = name
+                        .chars()
+                        .map(|c| {
+                            if matches!(c, '\t' | '\r' | '\n' | '|' | ':') {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect();
+                    let r = (col.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let g = (col.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let b = (col.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    format!("{}:#{:02X}{:02X}{:02X}", clean, r, g, b)
+                })
+                .collect();
             let _ = writeln!(
                 writer,
-                "META\t{}\t{}\t{}\t{}",
+                "META\t{}\t{}\t{}\t{}\t{}",
                 seed,
                 map_size,
                 selected_factions.len(),
-                roster.join(",")
+                roster.join(","),
+                display.join("|")
             );
             let _ = writer.flush();
             self.writer = Some(writer);
@@ -156,6 +182,17 @@ fn format_entry_line(entry: &AiDecisionEntry) -> String {
     )
 }
 
+fn parse_hex_rgb(hex: &str) -> Option<Color> {
+    let digits = hex.trim_start_matches('#');
+    if digits.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&digits[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&digits[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&digits[4..6], 16).ok()?;
+    Some(Color::from_rgba(r, g, b, 255))
+}
+
 fn poll_ipc_file(
     path: &str,
     last_pos: &mut u64,
@@ -163,6 +200,7 @@ fn poll_ipc_file(
     entries: &mut Vec<AiDecisionEntry>,
     meta: &mut (u64, usize, usize),
     roster: &mut Vec<usize>,
+    display_profiles: &mut Vec<(String, Color)>,
     cleared_count: &mut usize,
 ) {
     let Ok(metadata) = fs::metadata(path) else {
@@ -216,6 +254,15 @@ fn poll_ipc_file(
             if roster.is_empty() {
                 *roster = (0..num_players.min(8)).collect();
             }
+            display_profiles.clear();
+            if parts.len() >= 6 && !parts[5].is_empty() {
+                for item in parts[5].split('|') {
+                    if let Some((nm, hx)) = item.rsplit_once(':') {
+                        let col = parse_hex_rgb(hx).unwrap_or(WHITE);
+                        display_profiles.push((nm.to_string(), col));
+                    }
+                }
+            }
         } else if parts.first() == Some(&"ENTRY") && parts.len() >= 6 {
             let cycle = parts[1].parse::<u32>().unwrap_or(1);
             let time_in_sim = parts[2].parse::<f32>().unwrap_or(0.0);
@@ -223,14 +270,23 @@ fn poll_ipc_file(
             let Some(category) = DecisionCategory::from_tag(parts[4]) else {
                 continue;
             };
-            let faction_id = roster.get(player_id).copied().unwrap_or(player_id);
+            let (player_name, player_color) =
+                if let Some((nm, col)) = display_profiles.get(player_id) {
+                    (nm.clone(), *col)
+                } else {
+                    let faction_id = roster.get(player_id).copied().unwrap_or(player_id);
+                    (
+                        faction_short_name(faction_id).to_string(),
+                        player_palette(faction_id),
+                    )
+                };
             let message = parts[5..].join("\t");
             entries.push(AiDecisionEntry {
                 cycle,
                 time_in_sim,
                 player_id,
-                player_name: faction_short_name(faction_id).to_string(),
-                player_color: player_palette(faction_id),
+                player_name,
+                player_color,
                 category,
                 message,
             });
@@ -260,6 +316,7 @@ pub async fn run_log_window(ipc_path: String) {
     let mut partial = String::new();
     let mut meta = (0u64, 0usize, 4usize);
     let mut roster: Vec<usize> = (0..4).collect();
+    let mut display_profiles: Vec<(String, Color)> = Vec::new();
     let mut cleared_count = 0usize;
     let mut scroll = 0usize;
     let mut auto_scroll = true;
@@ -286,6 +343,7 @@ pub async fn run_log_window(ipc_path: String) {
                 &mut entries,
                 &mut meta,
                 &mut roster,
+                &mut display_profiles,
                 &mut cleared_count,
             );
         }
@@ -387,9 +445,13 @@ pub async fn run_log_window(ipc_path: String) {
         let (mx, my) = mouse_position();
         for pid in 0..meta.2.min(8) {
             let active = faction_filter == Some(pid);
-            let faction_id = roster.get(pid).copied().unwrap_or(pid);
-            let col = player_palette(faction_id);
-            let sname = faction_short_name(faction_id);
+            let (full_name, col) = if let Some((nm, c)) = display_profiles.get(pid) {
+                (nm.as_str(), *c)
+            } else {
+                let faction_id = roster.get(pid).copied().unwrap_or(pid);
+                (faction_short_name(faction_id), player_palette(faction_id))
+            };
+            let sname = truncate_chars(full_name, 8);
             let bw = 68.0;
             if cx + bw > w - 10.0 {
                 break;
@@ -404,9 +466,9 @@ pub async fn run_log_window(ipc_path: String) {
             };
             draw_rectangle(cx, cy, bw, 22.0, bg);
             draw_rectangle_lines(cx, cy, bw, 22.0, 1.0, col);
-            let dims = measure_text(sname, None, 13, 1.0);
+            let dims = measure_text(&sname, None, 13, 1.0);
             draw_text(
-                sname,
+                &sname,
                 cx + (bw - dims.width) * 0.5,
                 cy + 15.0,
                 13.0,

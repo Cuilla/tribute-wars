@@ -1,5 +1,6 @@
 use crate::game::GameState;
-use crate::types::{faction_profile, quota_for_map, GameConfig};
+use crate::tpp::load_scripts_from_dir;
+use crate::types::{faction_profile, quota_for_map, truncate_chars, GameConfig};
 use macroquad::prelude::*;
 
 pub fn ui_button(x: f32, y: f32, w: f32, h: f32, label: &str, active: bool) -> bool {
@@ -60,10 +61,10 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
 
     let sw = screen_width();
     let sh = screen_height();
-    let panel_w = 560.0;
-    let panel_h = 468.0;
+    let panel_w = 580.0;
+    let panel_h = 626.0;
     let px = (sw - panel_w) * 0.5;
-    let py = (sh - panel_h) * 0.5;
+    let py = ((sh - panel_h) * 0.5).max(8.0);
 
     draw_rectangle(px, py, panel_w, panel_h, Color::from_rgba(22, 27, 39, 255));
     draw_rectangle_lines(px, py, panel_w, panel_h, 2.0, Color::from_rgba(70, 90, 125, 255));
@@ -133,8 +134,9 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
     }
     y += 68.0;
 
+    let total_sel = cfg.total_selected();
     draw_text(
-        &format!("AI FACTIONS ({}/8 selected, min 2):", cfg.selected_factions.len()),
+        &format!("BUILT-IN AIs (Total: {}/8, min 2, max 8):", total_sel),
         left,
         y,
         17.0,
@@ -142,7 +144,7 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
     );
     y += 10.0;
     let (mx, my) = mouse_position();
-    let chip_w = 116.0;
+    let chip_w = 121.0;
     let chip_h = 42.0;
     let chip_gap = 8.0;
     for fid in 0..8usize {
@@ -190,10 +192,10 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
         );
         if hovered && is_mouse_button_pressed(MouseButton::Left) {
             if selected {
-                if cfg.selected_factions.len() > 2 {
+                if cfg.total_selected() > 2 {
                     cfg.selected_factions.retain(|&id| id != fid);
                 }
-            } else {
+            } else if cfg.total_selected() < 8 {
                 cfg.selected_factions.push(fid);
                 cfg.selected_factions.sort_unstable();
             }
@@ -201,17 +203,173 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
     }
     y += 108.0;
 
-    if ui_button(left + 12.0, y, 250.0, 44.0, "LAUNCH SIMULATION", true)
+    let list_w = 508.0;
+    draw_text(
+        &format!("CUSTOM T++ BOTS ({} found in scripts/):", cfg.available_tpp.len()),
+        left,
+        y + 12.0,
+        15.0,
+        Color::from_rgba(165, 225, 255, 255),
+    );
+    if ui_button(left + list_w - 66.0, y - 3.0, 66.0, 22.0, "Scan", false) {
+        let (scripts, errs) = load_scripts_from_dir();
+        cfg.available_tpp = scripts;
+        cfg.selected_tpp
+            .retain(|name| cfg.available_tpp.iter().any(|s| &s.name == name));
+        cfg.tpp_status = if !errs.is_empty() {
+            errs[0].clone()
+        } else {
+            format!("Loaded {} T++ script(s).", cfg.available_tpp.len())
+        };
+    }
+    y += 24.0;
+
+    let list_h = 104.0;
+    draw_rectangle(left, y, list_w, list_h, Color::from_rgba(11, 14, 22, 255));
+    draw_rectangle_lines(left, y, list_w, list_h, 1.0, Color::from_rgba(65, 82, 110, 255));
+
+    let row_h = 24.0;
+    let vis_rows = ((list_h - 6.0) / row_h).floor().max(1.0) as usize;
+    let total_tpp = cfg.available_tpp.len();
+    let max_scroll = total_tpp.saturating_sub(vis_rows);
+    let over_tpp = mx >= left && mx <= left + list_w && my >= y && my <= y + list_h;
+    if over_tpp {
+        let (_, wy) = mouse_wheel();
+        if wy > 0.01 {
+            cfg.tpp_scroll = cfg.tpp_scroll.saturating_sub(1);
+        } else if wy < -0.01 {
+            cfg.tpp_scroll = (cfg.tpp_scroll + 1).min(max_scroll);
+        }
+    }
+    if total_tpp > vis_rows {
+        let track_x = left + list_w - 7.0;
+        let track_y = y + 3.0;
+        let track_h = (list_h - 6.0).max(12.0);
+        let over_track = mx >= track_x - 3.0
+            && mx <= track_x + 8.0
+            && my >= track_y
+            && my <= track_y + track_h;
+        if over_track && is_mouse_button_pressed(MouseButton::Left) {
+            cfg.tpp_scrollbar_drag = true;
+        }
+        if !is_mouse_button_down(MouseButton::Left) {
+            cfg.tpp_scrollbar_drag = false;
+        }
+        if cfg.tpp_scrollbar_drag {
+            let ratio = ((my - track_y) / track_h).clamp(0.0, 1.0);
+            cfg.tpp_scroll = (ratio * max_scroll as f32).round() as usize;
+        }
+        cfg.tpp_scroll = cfg.tpp_scroll.min(max_scroll);
+
+        draw_rectangle(track_x, track_y, 5.0, track_h, Color::from_rgba(24, 30, 44, 255));
+        let thumb_ratio = (vis_rows as f32 / total_tpp as f32).clamp(0.15, 1.0);
+        let thumb_h = track_h * thumb_ratio;
+        let pos_ratio = cfg.tpp_scroll as f32 / max_scroll.max(1) as f32;
+        let thumb_y = track_y + pos_ratio * (track_h - thumb_h);
+        draw_rectangle(
+            track_x,
+            thumb_y,
+            5.0,
+            thumb_h,
+            if cfg.tpp_scrollbar_drag || over_track {
+                Color::from_rgba(140, 175, 225, 255)
+            } else {
+                Color::from_rgba(95, 125, 175, 255)
+            },
+        );
+    } else {
+        cfg.tpp_scroll = 0;
+        cfg.tpp_scrollbar_drag = false;
+    }
+
+    if cfg.available_tpp.is_empty() {
+        draw_text(
+            "No .tpp scripts in ./scripts/ — create one in BENCHMARK (T++).",
+            left + 12.0,
+            y + 28.0,
+            13.5,
+            Color::from_rgba(130, 145, 170, 255),
+        );
+    } else {
+        let start = cfg.tpp_scroll.min(max_scroll);
+        let end = (start + vis_rows).min(total_tpp);
+        let right_pad = if total_tpp > vis_rows { 10.0 } else { 2.0 };
+        for (row, idx) in (start..end).enumerate() {
+            let sc = &cfg.available_tpp[idx];
+            let ry = y + 3.0 + row as f32 * row_h;
+            let selected = cfg.selected_tpp.iter().any(|n| n == &sc.name);
+            let hovered = mx >= left + 2.0
+                && mx <= left + list_w - right_pad
+                && my >= ry
+                && my <= ry + 22.0;
+            let bg = if selected {
+                Color::new(sc.color.r * 0.42, sc.color.g * 0.42, sc.color.b * 0.42, 1.0)
+            } else if hovered {
+                Color::from_rgba(34, 42, 60, 255)
+            } else {
+                Color::from_rgba(18, 22, 32, 255)
+            };
+            draw_rectangle(left + 2.0, ry, list_w - right_pad - 2.0, 22.0, bg);
+            draw_rectangle(left + 2.0, ry, 5.0, 22.0, sc.color);
+            let badge = if selected { "[ON]" } else { "[  ]" };
+            draw_text(
+                badge,
+                left + 13.0,
+                ry + 15.5,
+                12.5,
+                if selected { GOLD } else { Color::from_rgba(110, 125, 150, 255) },
+            );
+            draw_text(
+                &truncate_chars(&sc.name, 26),
+                left + 52.0,
+                ry + 15.5,
+                14.0,
+                if selected { WHITE } else { Color::from_rgba(180, 190, 210, 255) },
+            );
+            let meta = format!("T++ | {} | {}r", truncate_chars(&sc.archetype, 10), sc.rules.len());
+            draw_text(
+                &meta,
+                left + list_w - right_pad - 165.0,
+                ry + 15.5,
+                12.0,
+                Color::from_rgba(160, 185, 215, 255),
+            );
+            if hovered && is_mouse_button_pressed(MouseButton::Left) {
+                if selected {
+                    if cfg.total_selected() > 2 {
+                        cfg.selected_tpp.retain(|n| n != &sc.name);
+                    }
+                } else if cfg.total_selected() < 8 {
+                    cfg.selected_tpp.push(sc.name.clone());
+                }
+            }
+        }
+    }
+    y += list_h + 14.0;
+
+    if !cfg.tpp_status.is_empty() {
+        draw_text(
+            &truncate_chars(&cfg.tpp_status, 68),
+            left,
+            y - 2.0,
+            12.0,
+            Color::from_rgba(135, 170, 200, 255),
+        );
+    }
+    y += 12.0;
+
+    if ui_button(left + 12.0, y, 260.0, 44.0, "LAUNCH SIMULATION", true)
         || is_key_pressed(KeyCode::Enter)
     {
         let seed = cfg.seed_input.parse::<u64>().unwrap_or(0);
-        return MenuAction::StartSimulation(GameState::new_with_factions(
+        let roster = cfg.build_roster();
+        return MenuAction::StartSimulation(GameState::new_with_roster(
             seed,
             cfg.map_size,
-            &cfg.selected_factions,
+            &roster,
         ));
     }
-    if ui_button(left + 276.0, y, 200.0, 44.0, "BENCHMARK (T++)", false) {
+    if ui_button(left + 286.0, y, 210.0, 44.0, "BENCHMARK (T++)", false) {
         return MenuAction::OpenBenchmark;
     }
 

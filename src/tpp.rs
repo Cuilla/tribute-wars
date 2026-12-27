@@ -831,6 +831,46 @@ pub fn parse_tpp(source: &str, default_color_idx: usize) -> Result<TppScript, St
     parser.parse_script(source, default_color_idx)
 }
 
+pub fn load_scripts_from_dir() -> (Vec<std::sync::Arc<TppScript>>, Vec<String>) {
+    let dir = std::path::Path::new("scripts");
+    let _ = std::fs::create_dir_all(dir);
+    let mut scripts: Vec<std::sync::Arc<TppScript>> = Vec::new();
+    let mut errors = Vec::new();
+
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return (scripts, errors);
+    };
+    let mut paths = Vec::new();
+    for entry in read_dir.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("tpp") {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+
+    for (idx, path) in paths.iter().enumerate() {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        match parse_tpp(&src, idx) {
+            Ok(script) => {
+                let arc = std::sync::Arc::new(script);
+                if let Some(pos) = scripts.iter().position(|s| s.name == arc.name) {
+                    scripts[pos] = arc;
+                } else {
+                    scripts.push(arc);
+                }
+            }
+            Err(e) => {
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                errors.push(format!("{}: {}", fname, e));
+            }
+        }
+    }
+    (scripts, errors)
+}
+
 pub fn starter_template(name: &str) -> String {
     format!(
         r#"ai "{}" {{

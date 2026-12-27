@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub struct GameState {
     pub seed: u64,
-    pub selected_factions: Vec<usize>,
+    pub initial_roster: Vec<(usize, Option<Arc<TppScript>>)>,
     pub rng: SeededRng,
     pub grid: Grid,
     pub players: Vec<Player>,
@@ -48,13 +48,27 @@ impl GameState {
         Self::new_with_factions(seed, map_size, &factions)
     }
 
+    #[allow(dead_code)]
     pub fn new_with_factions(seed: u64, map_size: usize, selected_factions: &[usize]) -> Self {
-        let roster: Vec<usize> = if selected_factions.is_empty() {
-            vec![0, 1]
+        let entries: Vec<(usize, Option<Arc<TppScript>>)> = selected_factions
+            .iter()
+            .copied()
+            .map(|fid| (fid, None))
+            .collect();
+        Self::new_with_roster(seed, map_size, &entries)
+    }
+
+    pub fn new_with_roster(
+        seed: u64,
+        map_size: usize,
+        entries: &[(usize, Option<Arc<TppScript>>)],
+    ) -> Self {
+        let roster: Vec<(usize, Option<Arc<TppScript>>)> = if entries.is_empty() {
+            vec![(0, None), (1, None)]
         } else {
-            selected_factions.iter().copied().take(8).collect()
+            entries.iter().take(8).cloned().collect()
         };
-        Self::new_with_log_window(seed, map_size, &roster, LogWindowHandle::new())
+        Self::new_internal(seed, map_size, &roster, LogWindowHandle::new(), false)
     }
 
     pub fn new_for_benchmark(
@@ -62,41 +76,23 @@ impl GameState {
         map_size: usize,
         entries: &[(usize, Option<Arc<TppScript>>)],
     ) -> Self {
-        let fids: Vec<usize> = entries.iter().map(|(fid, _)| *fid).collect();
-        let mut st = Self::new_internal(seed, map_size, &fids, LogWindowHandle::detached(), true);
-        for (i, (_, script_opt)) in entries.iter().enumerate() {
-            if let Some(script) = script_opt {
-                st.players[i].profile = script.profile;
-                st.players[i].name = script.name.clone();
-                st.players[i].color = script.color;
-                st.players[i].personality = script.profile.personality;
-                st.players[i].custom_script = Some(Arc::clone(script));
-            }
-        }
-        st
+        Self::new_internal(seed, map_size, entries, LogWindowHandle::detached(), true)
     }
 
     pub fn step_headless(&mut self, dt: f32) {
         self.step_simulation(dt);
     }
 
-    fn new_with_log_window(
-        seed: u64,
-        map_size: usize,
-        selected_factions: &[usize],
-        log_window: LogWindowHandle,
-    ) -> Self {
-        Self::new_internal(seed, map_size, selected_factions, log_window, false)
-    }
-
     fn new_internal(
         seed: u64,
         map_size: usize,
-        selected_factions: &[usize],
+        entries: &[(usize, Option<Arc<TppScript>>)],
         mut log_window: LogWindowHandle,
         headless: bool,
     ) -> Self {
-        let num_players = selected_factions.len();
+        let selected_factions_vec: Vec<usize> = entries.iter().map(|(fid, _)| *fid).collect();
+        let selected_factions = selected_factions_vec.as_slice();
+        let num_players = entries.len();
         let mut rng = SeededRng::new(seed);
         let mut grid = Grid::new(map_size, map_size, seed);
 
@@ -164,15 +160,25 @@ impl GameState {
         let mut units = Vec::new();
 
         for i in 0..num_players {
-            let faction_id = selected_factions[i];
-            let profile = faction_profile(faction_id);
+            let (faction_id, ref script_opt) = entries[i];
             let base_tile = base_positions[i];
+            let (profile, name, color, custom_script) = if let Some(script) = script_opt {
+                (
+                    script.profile,
+                    script.name.clone(),
+                    script.color,
+                    Some(Arc::clone(script)),
+                )
+            } else {
+                let pr = faction_profile(faction_id);
+                (pr, pr.name.to_string(), pr.color, None)
+            };
             let p = Player {
                 id: i,
                 faction_id,
                 profile,
-                name: profile.name.to_string(),
-                color: profile.color,
+                name,
+                color,
                 personality: profile.personality,
                 alive: true,
                 eliminated_reason: String::new(),
@@ -199,7 +205,7 @@ impl GameState {
                 power_used: 0,
                 house_income_rate: 0.0,
                 mining_danger_zones: Vec::new(),
-                custom_script: None,
+                custom_script,
                 custom_air_mode: TppAirMode::Auto,
                 custom_bonus_override: None,
             };
@@ -217,12 +223,16 @@ impl GameState {
 
         let (initial_quota, quota_step) = quota_for_map(map_size);
         if !headless {
-            log_window.reset(seed, map_size, selected_factions);
+            let display_profiles: Vec<(String, Color)> = players
+                .iter()
+                .map(|p| (p.short_name().to_string(), p.color))
+                .collect();
+            log_window.reset(seed, map_size, selected_factions, &display_profiles);
         }
 
         let mut state = Self {
             seed,
-            selected_factions: selected_factions.to_vec(),
+            initial_roster: entries.to_vec(),
             rng,
             grid,
             players,
@@ -390,9 +400,9 @@ impl GameState {
     pub fn restart(&mut self) {
         let seed = self.seed;
         let map_size = self.grid.width;
-        let roster = self.selected_factions.clone();
+        let roster = self.initial_roster.clone();
         let log_window = std::mem::replace(&mut self.log_window, LogWindowHandle::detached());
-        *self = Self::new_with_log_window(seed, map_size, &roster, log_window);
+        *self = Self::new_internal(seed, map_size, &roster, log_window, false);
     }
 
     pub fn update(&mut self, real_dt: f32) {
@@ -3669,10 +3679,11 @@ mod tests {
             });
         }
         let (q, step) = quota_for_map(map_size);
-        let selected_factions: Vec<usize> = (0..num_players).collect();
+        let initial_roster: Vec<(usize, Option<Arc<TppScript>>)> =
+            (0..num_players).map(|i| (i, None)).collect();
         GameState {
             seed: 1,
-            selected_factions,
+            initial_roster,
             rng: SeededRng::new(1),
             grid,
             players,

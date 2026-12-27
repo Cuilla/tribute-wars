@@ -655,6 +655,40 @@ pub struct GameConfig {
     pub seed_input: String,
     pub map_size: usize,
     pub selected_factions: Vec<usize>,
+    pub available_tpp: Vec<Arc<TppScript>>,
+    pub selected_tpp: Vec<String>,
+    pub tpp_scroll: usize,
+    pub tpp_scrollbar_drag: bool,
+    pub tpp_status: String,
+}
+
+impl GameConfig {
+    pub fn total_selected(&self) -> usize {
+        self.selected_factions.len()
+            + self
+                .selected_tpp
+                .iter()
+                .filter(|name| self.available_tpp.iter().any(|s| &s.name == *name))
+                .count()
+    }
+
+    pub fn build_roster(&self) -> Vec<(usize, Option<Arc<TppScript>>)> {
+        let mut out: Vec<(usize, Option<Arc<TppScript>>)> = self
+            .selected_factions
+            .iter()
+            .copied()
+            .map(|fid| (fid, None))
+            .collect();
+        for name in &self.selected_tpp {
+            if out.len() >= 8 {
+                break;
+            }
+            if let Some(script) = self.available_tpp.iter().find(|s| &s.name == name) {
+                out.push((0, Some(Arc::clone(script))));
+            }
+        }
+        out
+    }
 }
 
 pub fn player_palette(idx: usize) -> Color {

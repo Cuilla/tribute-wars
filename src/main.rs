@@ -36,10 +36,23 @@ fn log_window_conf() -> Conf {
 
 async fn run_game() {
     let mut screen = AppScreen::Menu;
+    let (available_tpp, tpp_errs) = tpp::load_scripts_from_dir();
+    let tpp_status = if !tpp_errs.is_empty() {
+        tpp_errs[0].clone()
+    } else if available_tpp.is_empty() {
+        String::new()
+    } else {
+        format!("Loaded {} T++ script(s).", available_tpp.len())
+    };
     let mut cfg = GameConfig {
         seed_input: "202607".to_string(),
         map_size: 48,
         selected_factions: vec![0, 1, 2, 3],
+        available_tpp,
+        selected_tpp: Vec::new(),
+        tpp_scroll: 0,
+        tpp_scrollbar_drag: false,
+        tpp_status,
     };
     let mut game: Option<GameState> = None;
     let mut bench: Option<BenchmarkState> = None;
@@ -79,6 +92,15 @@ async fn run_game() {
                     let dt = get_frame_time().min(0.05);
                     if b.draw(dt) {
                         bench = None;
+                        let (scripts, errs) = tpp::load_scripts_from_dir();
+                        cfg.available_tpp = scripts;
+                        cfg.selected_tpp
+                            .retain(|name| cfg.available_tpp.iter().any(|s| &s.name == name));
+                        cfg.tpp_status = if !errs.is_empty() {
+                            errs[0].clone()
+                        } else {
+                            format!("Loaded {} T++ script(s).", cfg.available_tpp.len())
+                        };
                         screen = AppScreen::Menu;
                     }
                 }
