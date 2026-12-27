@@ -1,5 +1,5 @@
 use crate::rng::fbm_noise;
-use crate::types::{AStarNode, MAX_TILE_RESOURCE};
+use crate::types::{AStarNode, BuildingKind, TileOccupant, MAX_TILE_RESOURCE};
 use std::collections::{BinaryHeap, VecDeque};
 
 pub struct Grid {
@@ -7,6 +7,7 @@ pub struct Grid {
     pub height: usize,
     pub resources: Vec<f32>,
     pub rocks: Vec<bool>,
+    pub occupants: Vec<TileOccupant>,
 }
 
 impl Grid {
@@ -32,6 +33,7 @@ impl Grid {
             height,
             resources,
             rocks,
+            occupants: vec![TileOccupant::Empty; len],
         }
     }
 
@@ -43,6 +45,47 @@ impl Grid {
     #[inline]
     pub fn is_passable(&self, x: usize, y: usize) -> bool {
         !self.rocks[self.idx(x, y)]
+    }
+
+    #[inline]
+    pub fn is_occupied(&self, x: usize, y: usize) -> bool {
+        self.occupants[self.idx(x, y)] != TileOccupant::Empty
+    }
+
+    #[inline]
+    pub fn is_walkable_for(&self, x: usize, y: usize, owner: usize) -> bool {
+        let idx = self.idx(x, y);
+        if self.rocks[idx] {
+            return false;
+        }
+        match self.occupants[idx] {
+            TileOccupant::Empty => true,
+            TileOccupant::Building {
+                owner: b_owner,
+                kind: BuildingKind::Door,
+            } => b_owner == owner,
+            TileOccupant::Building { .. } => false,
+        }
+    }
+
+    #[inline]
+    pub fn blocks_projectile_for(&self, x: usize, y: usize, attacker_owner: usize) -> bool {
+        let idx = self.idx(x, y);
+        if self.rocks[idx] {
+            return true;
+        }
+        match self.occupants[idx] {
+            TileOccupant::Building {
+                owner: b_owner,
+                kind: BuildingKind::Wall | BuildingKind::Door,
+            } => b_owner != attacker_owner,
+            _ => false,
+        }
+    }
+
+    pub fn set_occupant(&mut self, x: usize, y: usize, occupant: TileOccupant) {
+        let idx = self.idx(x, y);
+        self.occupants[idx] = occupant;
     }
 
     pub fn clear_area(&mut self, cx: usize, cy: usize, radius: i32, enrich_ring: bool) {
@@ -67,6 +110,40 @@ impl Grid {
         }
     }
 
+    pub fn find_nearest_passable_for(
+        &self,
+        fx: f32,
+        fy: f32,
+        max_radius: i32,
+        owner: usize,
+    ) -> Option<(usize, usize)> {
+        let cx = (fx.floor() as i32).clamp(0, self.width as i32 - 1);
+        let cy = (fy.floor() as i32).clamp(0, self.height as i32 - 1);
+        if self.is_walkable_for(cx as usize, cy as usize, owner) {
+            return Some((cx as usize, cy as usize));
+        }
+
+        for r in 1..=max_radius {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r {
+                        continue;
+                    }
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < self.width && (ny as usize) < self.height
+                    {
+                        if self.is_walkable_for(nx as usize, ny as usize, owner) {
+                            return Some((nx as usize, ny as usize));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(dead_code)]
     pub fn find_nearest_passable(&self, fx: f32, fy: f32, max_radius: i32) -> Option<(usize, usize)> {
         let cx = (fx.floor() as i32).clamp(0, self.width as i32 - 1);
         let cy = (fy.floor() as i32).clamp(0, self.height as i32 - 1);
@@ -144,6 +221,7 @@ impl Grid {
         }
     }
 
+    #[allow(dead_code)]
     pub fn has_line_of_sight(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
         let dx = x2 - x1;
         let dy = y2 - y1;
@@ -171,6 +249,44 @@ impl Grid {
         true
     }
 
+    pub fn has_line_of_sight_for(
+        &self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        attacker_owner: usize,
+        ignore_tile: Option<(usize, usize)>,
+    ) -> bool {
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 0.05 {
+            return true;
+        }
+        let steps = (dist / 0.25).ceil() as usize;
+        for s in 1..steps {
+            let t = s as f32 / steps as f32;
+            let sx = x1 + dx * t;
+            let sy = y1 + dy * t;
+            if sx < 0.0 || sy < 0.0 {
+                return false;
+            }
+            let tx = sx.floor() as usize;
+            let ty = sy.floor() as usize;
+            if tx >= self.width || ty >= self.height {
+                return false;
+            }
+            if ignore_tile == Some((tx, ty)) {
+                continue;
+            }
+            if self.blocks_projectile_for(tx, ty, attacker_owner) {
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline]
     fn octile_heuristic(a: (usize, usize), b: (usize, usize)) -> i32 {
         let dx = (a.0 as i32 - b.0 as i32).abs();
@@ -179,11 +295,34 @@ impl Grid {
         min_d * 14 + (max_d - min_d) * 10
     }
 
+    #[allow(dead_code)]
     pub fn find_path(&self, start: (usize, usize), goal: (usize, usize)) -> Option<Vec<(usize, usize)>> {
+        self.find_path_inner(start, goal, None)
+    }
+
+    pub fn find_path_for(
+        &self,
+        start: (usize, usize),
+        goal: (usize, usize),
+        owner: usize,
+    ) -> Option<Vec<(usize, usize)>> {
+        self.find_path_inner(start, goal, Some(owner))
+    }
+
+    fn find_path_inner(
+        &self,
+        start: (usize, usize),
+        goal: (usize, usize),
+        owner: Option<usize>,
+    ) -> Option<Vec<(usize, usize)>> {
+        let walkable = |x: usize, y: usize| match owner {
+            Some(o) => self.is_walkable_for(x, y, o),
+            None => self.is_passable(x, y),
+        };
         if start == goal {
             return Some(Vec::new());
         }
-        if !self.is_passable(goal.0, goal.1) {
+        if !walkable(goal.0, goal.1) {
             return None;
         }
 
@@ -256,11 +395,11 @@ impl Grid {
                 }
                 let ux = nx as usize;
                 let uy = ny as usize;
-                if !self.is_passable(ux, uy) {
+                if !walkable(ux, uy) {
                     continue;
                 }
                 if dx != 0 && dy != 0 {
-                    if !self.is_passable(ux, cy as usize) || !self.is_passable(cx as usize, uy) {
+                    if !walkable(ux, cy as usize) || !walkable(cx as usize, uy) {
                         continue;
                     }
                 }
@@ -294,6 +433,7 @@ mod tests {
             height: h,
             resources: vec![MAX_TILE_RESOURCE; w * h],
             rocks: vec![false; w * h],
+            occupants: vec![TileOccupant::Empty; w * h],
         }
     }
 

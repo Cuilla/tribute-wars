@@ -46,11 +46,18 @@ Each faction is randomly assigned one of the following strategies:
 - **Economic** — focuses on a higher number of workers (7) and is more inclined to invest in tribute bonuses.
 - **Tribute Hunter** — accumulates a large reserve in advance to consistently claim rewards for additional tribute.
 
+### Base Fortifications (Cycle 2+)
+- **Wall** (`15`, `260 HP`) — blocks ground movement and blocks enemy projectiles/lasers (friendly units and turrets can shoot out through their own walls).
+- **Door** (`20`, `200 HP`) — built into the cardinal sides of the wall perimeter. Owning AI's units pass through freely; enemy units and projectiles are blocked.
+- **Turret** (`55`, `180 HP`) — stationary defense (`range 5.2`, `18 dmg`, requires `1` power). Fires at enemy ground units and aircraft when powered.
+- **Reactor** (`65`, `220 HP`) — generates `2` power capacity to keep turrets online. If reactors are destroyed, excess turrets shut down.
+- **Post-Victory Continuation** — when one AI remains, the victory banner is shown and logged once, and the simulation keeps running (the winner continues building, gathering, and paying tribute).
+
 ## AI Decision Log Window (Separate Window)
 
 In simulation mode, the AI ​​decision log opens in a **separate system window**, which can be moved to another monitor and resized independently of the main game window.
 - Opening/Closing: Use the **`Open AI Decision Log Window (L)`** button in the side panel or press the **`L`** key.
-- **Filters**: Available by category (`ALL`, `PROD`, `TRIB`, `CMBT`, `MINE`, `AIR`) and by faction.
+- **Filters**: Available by category (`ALL`, `PROD`, `BLD`, `TRIB`, `CMBT`, `MINE`, `AIR`) and by faction.
 - **Copying**: The **`Copy`** button (or **`Ctrl+C`** while in the log window) copies the filtered list of decisions to the clipboard.
 - **List Management**: Supports mouse-wheel scrolling, **`Follow` / `Hold`** modes (for automatic scrolling to new entries), and a **`Clear`** button. - When closing the game or returning to the main menu, the separate log window closes automatically.
 

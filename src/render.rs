@@ -69,6 +69,98 @@ impl GameState {
             Color::from_rgba(90, 105, 130, 255),
         );
 
+        for b in &self.buildings {
+            if !b.alive {
+                continue;
+            }
+            let sx = self.cam_x + b.tile.0 as f32 * tp;
+            let sy = self.cam_y + b.tile.1 as f32 * tp;
+            let cx = sx + tp * 0.5;
+            let cy = sy + tp * 0.5;
+            let col = self.players[b.owner].color;
+
+            match b.kind {
+                BuildingKind::Wall => {
+                    draw_rectangle(sx + 0.5, sy + 0.5, tp - 1.0, tp - 1.0, Color::from_rgba(40, 46, 58, 255));
+                    draw_rectangle(
+                        sx + tp * 0.14,
+                        sy + tp * 0.14,
+                        tp * 0.72,
+                        tp * 0.72,
+                        Color::from_rgba(72, 82, 100, 255),
+                    );
+                    draw_rectangle_lines(sx + 1.0, sy + 1.0, tp - 2.0, tp - 2.0, 1.8, col);
+                }
+                BuildingKind::Door => {
+                    draw_rectangle(sx + 1.0, sy + 1.0, tp - 2.0, tp - 2.0, Color::from_rgba(26, 30, 40, 225));
+                    draw_rectangle_lines(sx + 1.0, sy + 1.0, tp - 2.0, tp - 2.0, 2.0, col);
+                    let bar_w = (tp * 0.18).max(2.0);
+                    draw_rectangle(cx - bar_w * 1.4, sy + tp * 0.2, bar_w, tp * 0.6, col);
+                    draw_rectangle(cx + bar_w * 0.4, sy + tp * 0.2, bar_w, tp * 0.6, col);
+                }
+                BuildingKind::Turret => {
+                    let r = (tp * 0.42).max(4.5);
+                    draw_circle(cx, cy, r + 1.0, BLACK);
+                    draw_circle(cx, cy, r, Color::from_rgba(44, 52, 66, 255));
+                    draw_circle_lines(cx, cy, r, 1.8, col);
+                    let core_col = if b.powered {
+                        Color::from_rgba(110, 240, 255, 255)
+                    } else {
+                        Color::from_rgba(180, 65, 65, 255)
+                    };
+                    draw_circle(cx, cy, (r * 0.42).max(2.0), core_col);
+                    if b.powered {
+                        draw_circle_lines(
+                            cx,
+                            cy,
+                            (r * 0.72).max(3.0),
+                            1.2,
+                            Color::from_rgba(120, 240, 255, 180),
+                        );
+                    }
+                }
+                BuildingKind::Reactor => {
+                    let pad = tp * 0.1;
+                    draw_rectangle(
+                        sx + pad,
+                        sy + pad,
+                        tp - pad * 2.0,
+                        tp - pad * 2.0,
+                        Color::from_rgba(24, 34, 52, 255),
+                    );
+                    draw_rectangle_lines(
+                        sx + pad,
+                        sy + pad,
+                        tp - pad * 2.0,
+                        tp - pad * 2.0,
+                        1.8,
+                        col,
+                    );
+                    let pulse = 0.8 + 0.2 * (self.sim_time * 4.5).sin();
+                    draw_circle(
+                        cx,
+                        cy,
+                        (tp * 0.28 * pulse).max(2.5),
+                        Color::from_rgba(80, 215, 255, 235),
+                    );
+                    draw_circle(cx, cy, (tp * 0.14).max(1.5), WHITE);
+                }
+            }
+
+            if b.hp < b.max_hp - 0.5 {
+                let bw = (tp * 0.85).max(10.0);
+                let ratio = (b.hp / b.max_hp).clamp(0.0, 1.0);
+                draw_rectangle(cx - bw * 0.5, sy - 4.0, bw, 3.0, BLACK);
+                draw_rectangle(
+                    cx - bw * 0.5,
+                    sy - 4.0,
+                    bw * ratio,
+                    3.0,
+                    Color::from_rgba(245, 200, 90, 255),
+                );
+            }
+        }
+
         for p in &self.players {
             if !p.alive {
                 continue;
@@ -262,13 +354,37 @@ impl GameState {
                 let idx = self.grid.idx(tx as usize, ty as usize);
                 let info = if self.grid.rocks[idx] {
                     format!("Tile ({}, {}) | Impassable Rock", tx, ty)
+                } else if let Some(b) = self
+                    .buildings
+                    .iter()
+                    .find(|b| b.alive && b.tile == (tx as usize, ty as usize))
+                {
+                    let extra = match b.kind {
+                        BuildingKind::Turret => {
+                            if b.powered { " [ON]" } else { " [NO PWR]" }
+                        }
+                        BuildingKind::Reactor => " [+2 Pwr]",
+                        BuildingKind::Door => " [Own Pass]",
+                        BuildingKind::Wall => " [Blocks Enemy]",
+                    };
+                    format!(
+                        "({}, {}) | {} {}{} {:.0}/{:.0}",
+                        tx,
+                        ty,
+                        faction_short_name(b.owner),
+                        b.kind.name(),
+                        extra,
+                        b.hp,
+                        b.max_hp
+                    )
                 } else {
                     format!(
                         "Tile ({}, {}) | Resources: {:.0}/100",
                         tx, ty, self.grid.resources[idx]
                     )
                 };
-                draw_rectangle(10.0, view_h - 34.0, 290.0, 24.0, Color::from_rgba(12, 15, 22, 215));
+                let tip_w = (info.len() as f32 * 7.6 + 20.0).max(290.0);
+                draw_rectangle(10.0, view_h - 34.0, tip_w, 24.0, Color::from_rgba(12, 15, 22, 215));
                 draw_text(&info, 18.0, view_h - 17.0, 16.0, LIGHTGRAY);
             }
         }
@@ -283,7 +399,7 @@ impl GameState {
             let dims = measure_text(banner, None, 28, 1.0);
             draw_text(banner, bx + (bw - dims.width) * 0.5, by + 38.0, 28.0, GOLD);
             let sub = format!(
-                "Finished on Cycle {} | Use Sidebar to Restart or Menu",
+                "Cycle {} | Simulation continues — Restart or Menu to reset",
                 self.cycle_number
             );
             let sdims = measure_text(&sub, None, 16, 1.0);
@@ -444,12 +560,18 @@ impl GameState {
 
                 draw_text(
                     &format!(
-                        "W:{} S:{} P:{}  HP:{:.0}/{:.0}",
-                        w_counts[p.id], s_counts[p.id], p_counts[p.id], p.base_hp, p.base_max_hp
+                        "W:{} S:{} P:{} E:{}/{} HP:{:.0}/{:.0}",
+                        w_counts[p.id],
+                        s_counts[p.id],
+                        p_counts[p.id],
+                        p.power_used,
+                        p.power_produced,
+                        p.base_hp,
+                        p.base_max_hp
                     ),
                     px + 11.0,
                     y + 34.0,
-                    14.0,
+                    13.0,
                     Color::from_rgba(195, 205, 220, 255),
                 );
 

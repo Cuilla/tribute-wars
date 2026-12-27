@@ -12,6 +12,7 @@ pub struct GameState {
     pub grid: Grid,
     pub players: Vec<Player>,
     pub units: Vec<Unit>,
+    pub buildings: Vec<Building>,
     pub effects: Vec<VisualEffect>,
     pub logs: VecDeque<(String, Color)>,
     pub event_copy_timer: f32,
@@ -26,6 +27,7 @@ pub struct GameState {
     pub sim_speed: f32,
     pub paused: bool,
     pub winner: Option<String>,
+    pub winner_announced: bool,
     pub cam_x: f32,
     pub cam_y: f32,
     pub tile_px: f32,
@@ -135,6 +137,7 @@ impl GameState {
                 total_mined: 0.0,
                 total_tribute_sent: 0.0,
                 build_cooldown: 1.0,
+                fort_cooldown: 2.5,
                 emergency_worker_cooldown: 0.0,
                 plane_rebuild_cooldown: 0.0,
                 urgent_logged_cycle: 0,
@@ -145,6 +148,8 @@ impl GameState {
                 hp_mult: 1.0,
                 dmg_mult: 1.0,
                 speed_mult: 1.0,
+                power_produced: 0,
+                power_used: 0,
             };
 
             units.push(Self::make_unit(
@@ -167,6 +172,7 @@ impl GameState {
             grid,
             players,
             units,
+            buildings: Vec::new(),
             effects: Vec::new(),
             logs: VecDeque::new(),
             event_copy_timer: 0.0,
@@ -181,6 +187,7 @@ impl GameState {
             sim_speed: 1.0,
             paused: false,
             winner: None,
+            winner_announced: false,
             cam_x: 0.0,
             cam_y: 0.0,
             tile_px: 16.0,
@@ -322,8 +329,11 @@ impl GameState {
     pub fn update(&mut self, real_dt: f32) {
         self.event_copy_timer = (self.event_copy_timer - real_dt).max(0.0);
         self.handle_camera_input(real_dt);
+        self.advance_simulation(real_dt);
+    }
 
-        if self.paused || self.winner.is_some() {
+    pub fn advance_simulation(&mut self, real_dt: f32) {
+        if self.paused {
             self.update_effects(real_dt);
             return;
         }
@@ -332,10 +342,6 @@ impl GameState {
         let max_steps = 24usize;
         let mut steps = 0usize;
         while self.sim_accumulator >= FIXED_SIM_DT && steps < max_steps {
-            if self.winner.is_some() {
-                self.sim_accumulator = 0.0;
-                break;
-            }
             self.step_simulation(FIXED_SIM_DT);
             self.sim_accumulator -= FIXED_SIM_DT;
             steps += 1;
@@ -362,7 +368,7 @@ impl GameState {
         if is_key_pressed(KeyCode::R) {
             self.reset_camera();
         }
-        if is_key_pressed(KeyCode::Space) && self.winner.is_none() {
+        if is_key_pressed(KeyCode::Space) {
             self.paused = !self.paused;
         }
         if is_key_pressed(KeyCode::L) {
@@ -424,14 +430,12 @@ impl GameState {
         self.cycle_timer -= dt;
         if self.cycle_timer <= 0.0 {
             self.resolve_cycle();
-            if self.winner.is_some() {
-                return;
-            }
         }
 
         self.update_ai_production(dt);
 
         let mut actions = Vec::new();
+        self.update_power_and_turrets(dt, &mut actions);
         let unit_count = self.units.len();
 
         for i in 0..unit_count {
@@ -505,8 +509,12 @@ impl GameState {
                                 for c in cargo {
                                     let ox = (self.rng.next_f32() - 0.5) * 1.4;
                                     let oy = (self.rng.next_f32() - 0.5) * 1.4;
-                                    if let Some((px, py)) =
-                                        self.grid.find_nearest_passable(ux + ox, uy + oy, 2)
+                                    if let Some((px, py)) = self
+                                        .grid
+                                        .find_nearest_passable_for(ux + ox, uy + oy, 2, owner)
+                                        .or_else(|| {
+                                            self.grid.find_nearest_passable(ux + ox, uy + oy, 2)
+                                        })
                                     {
                                         let mut u = Self::make_unit(
                                             owner,
@@ -536,6 +544,41 @@ impl GameState {
                                     ),
                                 );
                             }
+                        }
+                    }
+                }
+                SimAction::DamageBuilding {
+                    building_idx,
+                    attacker_idx,
+                    dmg,
+                } => {
+                    if building_idx < self.buildings.len() && self.buildings[building_idx].alive {
+                        self.buildings[building_idx].hp -= dmg;
+                        if self.buildings[building_idx].hp <= 0.0 {
+                            let b_owner = self.buildings[building_idx].owner;
+                            let b_kind = self.buildings[building_idx].kind;
+                            let (tx, ty) = self.buildings[building_idx].tile;
+                            self.buildings[building_idx].alive = false;
+                            self.grid.set_occupant(tx, ty, TileOccupant::Empty);
+                            self.effects.push(VisualEffect::Ring {
+                                x: tx as f32 + 0.5,
+                                y: ty as f32 + 0.5,
+                                max_radius: 1.4,
+                                color: self.players[b_owner].color,
+                                ttl: 0.4,
+                                max_ttl: 0.4,
+                            });
+                            self.push_decision(
+                                b_owner,
+                                DecisionCategory::Combat,
+                                format!(
+                                    "{} at ({},{}) destroyed by {}",
+                                    b_kind.name(),
+                                    tx,
+                                    ty,
+                                    faction_short_name(attacker_idx)
+                                ),
+                            );
                         }
                     }
                 }
@@ -669,7 +712,11 @@ impl GameState {
                             let oy = (self.rng.next_f32() - 0.5) * 1.6;
                             let target = self
                                 .grid
-                                .find_nearest_passable(tx + ox, ty + oy, 5)
+                                .find_nearest_passable_for(tx + ox, ty + oy, 5, owner)
+                                .or_else(|| self.grid.find_nearest_passable(tx + ox, ty + oy, 5))
+                                .or_else(|| {
+                                    self.grid.find_nearest_passable_for(drop_x, drop_y, 5, owner)
+                                })
                                 .or_else(|| self.grid.find_nearest_passable(drop_x, drop_y, 5));
                             if let Some((ux, uy)) = target {
                                 let mut u = Self::make_unit(
@@ -683,7 +730,10 @@ impl GameState {
                                 u.hp = c.hp.min(c.max_hp);
                                 u.carrying = c.carrying;
                                 if c.kind == UnitKind::Worker {
-                                    u.worker_state = if c.carrying > 1.0 {
+                                    let max_carry = 22.0 * self.players[owner].carry_mult;
+                                    let keep_mining = mission == PlaneMission::Mining
+                                        && c.carrying < max_carry * 0.85;
+                                    u.worker_state = if !keep_mining && c.carrying > 1.0 {
                                         WorkerState::Returning
                                     } else {
                                         WorkerState::Seeking
@@ -748,8 +798,123 @@ impl GameState {
         if self.units.len() > 280 {
             self.units.retain(|u| u.alive);
         }
+        if self.buildings.len() > 240 {
+            self.buildings.retain(|b| b.alive);
+        }
 
         self.check_winner();
+    }
+
+    pub fn place_building(&mut self, owner: usize, kind: BuildingKind, tile: (usize, usize)) -> bool {
+        let (x, y) = tile;
+        if x >= self.grid.width || y >= self.grid.height {
+            return false;
+        }
+        if !self.grid.is_passable(x, y) || self.grid.is_occupied(x, y) {
+            return false;
+        }
+        if self.players[owner].base_tile == tile {
+            return false;
+        }
+        self.grid.set_occupant(x, y, TileOccupant::Building { owner, kind });
+        let max_hp = kind.max_hp();
+        self.buildings.push(Building {
+            owner,
+            kind,
+            tile,
+            alive: true,
+            hp: max_hp,
+            max_hp,
+            attack_cooldown: 0.0,
+            powered: false,
+        });
+        true
+    }
+
+    fn update_power_and_turrets(&mut self, dt: f32, actions: &mut Vec<SimAction>) {
+        let n = self.players.len();
+        let mut power_caps = vec![0usize; n];
+        let mut power_used = vec![0usize; n];
+
+        for b in &self.buildings {
+            if !b.alive || !self.players[b.owner].alive {
+                continue;
+            }
+            match b.kind {
+                BuildingKind::Reactor => power_caps[b.owner] += REACTOR_POWER,
+                BuildingKind::Turret => power_used[b.owner] += TURRET_POWER_COST,
+                _ => {}
+            }
+        }
+
+        for p_idx in 0..n {
+            self.players[p_idx].power_produced = power_caps[p_idx];
+            self.players[p_idx].power_used = power_used[p_idx];
+        }
+
+        let mut remaining_power = power_caps;
+        for b in &mut self.buildings {
+            if !b.alive || !self.players[b.owner].alive {
+                b.powered = false;
+                continue;
+            }
+            if b.kind != BuildingKind::Turret {
+                b.powered = b.kind == BuildingKind::Reactor;
+                continue;
+            }
+            if remaining_power[b.owner] >= TURRET_POWER_COST {
+                remaining_power[b.owner] -= TURRET_POWER_COST;
+                b.powered = true;
+            } else {
+                b.powered = false;
+                continue;
+            }
+
+            b.attack_cooldown = (b.attack_cooldown - dt).max(0.0);
+            if b.attack_cooldown > 0.0 {
+                continue;
+            }
+
+            let bx = b.tile.0 as f32 + 0.5;
+            let by = b.tile.1 as f32 + 0.5;
+            let owner = b.owner;
+            let mut best_target: Option<(usize, f32, f32, f32)> = None;
+
+            for (j, u) in self.units.iter().enumerate() {
+                if !u.alive || u.owner == owner || !self.players[u.owner].alive {
+                    continue;
+                }
+                let d = ((u.x - bx).powi(2) + (u.y - by).powi(2)).sqrt();
+                if d > TURRET_RANGE {
+                    continue;
+                }
+                let has_los = u.kind == UnitKind::Plane
+                    || self
+                        .grid
+                        .has_line_of_sight_for(bx, by, u.x, u.y, owner, Some(b.tile));
+                if !has_los {
+                    continue;
+                }
+                if best_target.map_or(true, |(_, bd, _, _)| d < bd) {
+                    best_target = Some((j, d, u.x, u.y));
+                }
+            }
+
+            if let Some((target_idx, _, tx, ty)) = best_target {
+                b.attack_cooldown = TURRET_FIRE_COOLDOWN;
+                actions.push(SimAction::DamageUnit {
+                    target_idx,
+                    dmg: TURRET_DAMAGE,
+                });
+                actions.push(SimAction::SpawnLaser {
+                    x1: bx,
+                    y1: by,
+                    x2: tx,
+                    y2: ty,
+                    color: Color::from_rgba(120, 240, 255, 255),
+                });
+            }
+        }
     }
 
     fn update_ai_production(&mut self, dt: f32) {
@@ -770,6 +935,8 @@ impl GameState {
                 (self.players[p_idx].plane_rebuild_cooldown - dt).max(0.0);
             self.players[p_idx].base_damage_timer =
                 (self.players[p_idx].base_damage_timer - dt).max(0.0);
+            self.players[p_idx].fort_cooldown =
+                (self.players[p_idx].fort_cooldown - dt).max(0.0);
 
             if urgent_tribute && self.players[p_idx].urgent_logged_cycle != cycle {
                 self.players[p_idx].urgent_logged_cycle = cycle;
@@ -784,8 +951,11 @@ impl GameState {
                 );
             }
 
-            self.players[p_idx].build_cooldown -= dt;
-            if self.players[p_idx].build_cooldown > 0.0 {
+            self.players[p_idx].build_cooldown =
+                (self.players[p_idx].build_cooldown - dt).max(0.0);
+            let can_spawn_unit = self.players[p_idx].build_cooldown <= 0.0;
+            let can_build_fort = self.players[p_idx].fort_cooldown <= 0.0;
+            if !can_spawn_unit && !can_build_fort {
                 continue;
             }
 
@@ -855,145 +1025,159 @@ impl GameState {
 
             let spendable = res - reserve;
 
+            let post_victory = self.winner_announced;
+            let soldier_cap = if post_victory { 36 } else { 18 };
             let target_workers = match pers {
                 AiPersonality::Economic => 7,
                 AiPersonality::TributeHunter => 6,
                 AiPersonality::Balanced => 5,
                 AiPersonality::Aggressive => 4,
             };
+            let extra_worker_cap = if post_victory {
+                target_workers + 6
+            } else {
+                target_workers + 2
+            };
 
-            let target_planes = match pers {
+            let base_target_planes = match pers {
                 AiPersonality::Aggressive => 2,
                 AiPersonality::Balanced => 2,
                 AiPersonality::Economic => 1,
                 AiPersonality::TributeHunter => 1,
             };
+            let target_planes = if post_victory {
+                base_target_planes + 2
+            } else {
+                base_target_planes
+            };
 
             let mut spawn_choice: Option<(UnitKind, f32, String)> = None;
 
-            if can_build_soldiers
-                && critical_threat
-                && res >= SOLDIER_COST
-                && (soldiers == 0 || (spendable < SOLDIER_COST && soldiers < 18))
-            {
-                let cause = if base_losing_hp {
-                    format!("base losing HP, res={:.0}", res)
-                } else {
-                    format!(
-                        "outnumbered {}v{} <10t, res={:.0}",
-                        enemies_in_10, defenders_in_10, res
-                    )
-                };
-                spawn_choice = Some((
-                    UnitKind::Soldier,
-                    SOLDIER_COST,
-                    format!("Emergency Defender ({})", cause),
-                ));
-            } else if workers == 0
-                && res >= WORKER_COST
-                && self.players[p_idx].emergency_worker_cooldown <= 0.0
-            {
-                let cd = if enemy_near_base { 7.5 } else { 5.0 };
-                self.players[p_idx].emergency_worker_cooldown = cd;
-                spawn_choice = Some((
-                    UnitKind::Worker,
-                    WORKER_COST,
-                    format!(
-                        "Emergency Worker (0 workers, res={:.0}, cd={:.0}s)",
-                        res, cd
-                    ),
-                ));
-            } else if workers < min_econ_workers
-                && res >= WORKER_COST
-                && (self.cycle_timer >= 8.0 || workers < 2)
-                && !(can_build_soldiers && critical_threat && soldiers == 0)
-            {
-                spawn_choice = Some((
-                    UnitKind::Worker,
-                    WORKER_COST,
-                    format!(
-                        "Economy-first Worker (w={}/{}, res={:.0})",
-                        workers + 1,
-                        min_econ_workers,
-                        res
-                    ),
-                ));
-            } else if can_build_soldiers
-                && enemy_near_base
-                && spendable >= SOLDIER_COST
-                && soldiers < 18
-            {
-                spawn_choice = Some((
-                    UnitKind::Soldier,
-                    SOLDIER_COST,
-                    format!(
-                        "Defense Soldier (enemy at base, s={}, spend={:.0})",
-                        soldiers + 1,
-                        spendable
-                    ),
-                ));
-            } else if workers >= min_econ_workers
-                && workers < target_workers
-                && spendable >= WORKER_COST
-                && (!can_build_soldiers || workers <= soldiers + 1)
-            {
-                spawn_choice = Some((
-                    UnitKind::Worker,
-                    WORKER_COST,
-                    format!(
-                        "Built Worker (w={}/{}, spend={:.0}, resv={:.0})",
-                        workers + 1,
-                        target_workers,
-                        spendable,
-                        reserve
-                    ),
-                ));
-            } else if can_build_soldiers
-                && workers >= min_econ_workers
-                && planes < target_planes
-                && soldiers >= 2
-                && self.players[p_idx].plane_rebuild_cooldown <= 0.0
-                && spendable >= PLANE_COST
-            {
-                spawn_choice = Some((
-                    UnitKind::Plane,
-                    PLANE_COST,
-                    format!(
-                        "Built Plane (p={}/{}, spend={:.0}, resv={:.0})",
-                        planes + 1,
-                        target_planes,
-                        spendable,
-                        reserve
-                    ),
-                ));
-            } else if can_build_soldiers
-                && workers >= min_econ_workers
-                && spendable >= SOLDIER_COST
-                && soldiers < 18
-            {
-                spawn_choice = Some((
-                    UnitKind::Soldier,
-                    SOLDIER_COST,
-                    format!(
-                        "Built Soldier (s={}, spend={:.0}, resv={:.0})",
-                        soldiers + 1,
-                        spendable,
-                        reserve
-                    ),
-                ));
-            } else if workers >= min_econ_workers
-                && spendable >= WORKER_COST
-                && workers < target_workers + 2
-            {
-                spawn_choice = Some((
-                    UnitKind::Worker,
-                    WORKER_COST,
-                    format!(
-                        "Built extra Worker (w={}, spend={:.0})",
-                        workers + 1,
-                        spendable
-                    ),
-                ));
+            if can_spawn_unit {
+                if can_build_soldiers
+                    && critical_threat
+                    && res >= SOLDIER_COST
+                    && (soldiers == 0 || (spendable < SOLDIER_COST && soldiers < soldier_cap))
+                {
+                    let cause = if base_losing_hp {
+                        format!("base losing HP, res={:.0}", res)
+                    } else {
+                        format!(
+                            "outnumbered {}v{} <10t, res={:.0}",
+                            enemies_in_10, defenders_in_10, res
+                        )
+                    };
+                    spawn_choice = Some((
+                        UnitKind::Soldier,
+                        SOLDIER_COST,
+                        format!("Emergency Defender ({})", cause),
+                    ));
+                } else if workers == 0
+                    && res >= WORKER_COST
+                    && self.players[p_idx].emergency_worker_cooldown <= 0.0
+                {
+                    let cd = if enemy_near_base { 7.5 } else { 5.0 };
+                    self.players[p_idx].emergency_worker_cooldown = cd;
+                    spawn_choice = Some((
+                        UnitKind::Worker,
+                        WORKER_COST,
+                        format!(
+                            "Emergency Worker (0 workers, res={:.0}, cd={:.0}s)",
+                            res, cd
+                        ),
+                    ));
+                } else if workers < min_econ_workers
+                    && res >= WORKER_COST
+                    && (self.cycle_timer >= 8.0 || workers < 2)
+                    && !(can_build_soldiers && critical_threat && soldiers == 0)
+                {
+                    spawn_choice = Some((
+                        UnitKind::Worker,
+                        WORKER_COST,
+                        format!(
+                            "Economy-first Worker (w={}/{}, res={:.0})",
+                            workers + 1,
+                            min_econ_workers,
+                            res
+                        ),
+                    ));
+                } else if can_build_soldiers
+                    && enemy_near_base
+                    && spendable >= SOLDIER_COST
+                    && soldiers < soldier_cap
+                {
+                    spawn_choice = Some((
+                        UnitKind::Soldier,
+                        SOLDIER_COST,
+                        format!(
+                            "Defense Soldier (enemy at base, s={}, spend={:.0})",
+                            soldiers + 1,
+                            spendable
+                        ),
+                    ));
+                } else if workers >= min_econ_workers
+                    && workers < target_workers
+                    && spendable >= WORKER_COST
+                    && (!can_build_soldiers || workers <= soldiers + 1)
+                {
+                    spawn_choice = Some((
+                        UnitKind::Worker,
+                        WORKER_COST,
+                        format!(
+                            "Built Worker (w={}/{}, spend={:.0}, resv={:.0})",
+                            workers + 1,
+                            target_workers,
+                            spendable,
+                            reserve
+                        ),
+                    ));
+                } else if can_build_soldiers
+                    && workers >= min_econ_workers
+                    && planes < target_planes
+                    && soldiers >= 2
+                    && self.players[p_idx].plane_rebuild_cooldown <= 0.0
+                    && spendable >= PLANE_COST
+                {
+                    spawn_choice = Some((
+                        UnitKind::Plane,
+                        PLANE_COST,
+                        format!(
+                            "Built Plane (p={}/{}, spend={:.0}, resv={:.0})",
+                            planes + 1,
+                            target_planes,
+                            spendable,
+                            reserve
+                        ),
+                    ));
+                } else if can_build_soldiers
+                    && workers >= min_econ_workers
+                    && spendable >= SOLDIER_COST
+                    && soldiers < soldier_cap
+                {
+                    spawn_choice = Some((
+                        UnitKind::Soldier,
+                        SOLDIER_COST,
+                        format!(
+                            "Built Soldier (s={}, spend={:.0}, resv={:.0})",
+                            soldiers + 1,
+                            spendable,
+                            reserve
+                        ),
+                    ));
+                } else if workers >= min_econ_workers
+                    && spendable >= WORKER_COST
+                    && workers < extra_worker_cap
+                {
+                    spawn_choice = Some((
+                        UnitKind::Worker,
+                        WORKER_COST,
+                        format!(
+                            "Built extra Worker (w={}, spend={:.0})",
+                            workers + 1,
+                            spendable
+                        ),
+                    ));
+                }
             }
 
             if let Some((kind, cost, reason)) = spawn_choice {
@@ -1010,6 +1194,265 @@ impl GameState {
                     hp_mult,
                 ));
                 self.push_decision(p_idx, DecisionCategory::Production, reason);
+            }
+
+            // Build fortifications on their own cooldown so AIs actively fortify
+            // during the match instead of waiting until soldiers hit the cap.
+            if can_build_fort
+                && can_build_soldiers
+                && workers >= min_econ_workers
+                && (soldiers >= 2 || enemy_near_base)
+            {
+                let fort_spendable = self.players[p_idx].resources - reserve;
+                if fort_spendable > 0.0 {
+                    self.try_build_fortification(
+                        p_idx,
+                        pers,
+                        fort_spendable,
+                        soldiers,
+                        enemy_near_base,
+                        post_victory,
+                    );
+                }
+            }
+        }
+    }
+
+    fn is_tile_clear_for_building(&self, tile: (usize, usize)) -> bool {
+        let (x, y) = tile;
+        if x >= self.grid.width || y >= self.grid.height {
+            return false;
+        }
+        if !self.grid.is_passable(x, y) || self.grid.is_occupied(x, y) {
+            return false;
+        }
+        for p in &self.players {
+            if p.alive && p.base_tile == tile {
+                return false;
+            }
+        }
+        let cx = x as f32 + 0.5;
+        let cy = y as f32 + 0.5;
+        !self.units.iter().any(|u| {
+            u.alive
+                && u.kind != UnitKind::Plane
+                && (u.x - cx).powi(2) + (u.y - cy).powi(2) < 0.30
+        })
+    }
+
+    fn try_build_fortification(
+        &mut self,
+        p_idx: usize,
+        pers: AiPersonality,
+        spendable: f32,
+        soldiers: usize,
+        enemy_near_base: bool,
+        post_victory: bool,
+    ) {
+        let (bx, by) = self.players[p_idx].base_tile;
+        let ibx = bx as i32;
+        let iby = by as i32;
+        let w = self.grid.width as i32;
+        let h = self.grid.height as i32;
+
+        let mut reactor_slots = Vec::new();
+        for (dx, dy) in [(-2, -1), (2, 1), (-1, 2), (1, -2)] {
+            let nx = ibx + dx;
+            let ny = iby + dy;
+            if nx >= 1 && ny >= 1 && nx < w - 1 && ny < h - 1 {
+                reactor_slots.push((nx as usize, ny as usize));
+            }
+        }
+        if post_victory {
+            for (dx, dy) in [(-4, -1), (4, 1), (-1, 4), (1, -4), (-4, 1), (4, -1)] {
+                let nx = ibx + dx;
+                let ny = iby + dy;
+                if nx >= 1 && ny >= 1 && nx < w - 1 && ny < h - 1 {
+                    reactor_slots.push((nx as usize, ny as usize));
+                }
+            }
+        }
+
+        let mut turret_slots = Vec::new();
+        for (dx, dy) in [(-2, -2), (2, -2), (-2, 2), (2, 2)] {
+            let nx = ibx + dx;
+            let ny = iby + dy;
+            if nx >= 1 && ny >= 1 && nx < w - 1 && ny < h - 1 {
+                turret_slots.push((nx as usize, ny as usize));
+            }
+        }
+        if post_victory {
+            for (dx, dy) in [(-4, -4), (4, -4), (-4, 4), (4, 4), (-4, -2), (4, 2), (-2, 4), (2, -4)]
+            {
+                let nx = ibx + dx;
+                let ny = iby + dy;
+                if nx >= 1 && ny >= 1 && nx < w - 1 && ny < h - 1 {
+                    turret_slots.push((nx as usize, ny as usize));
+                }
+            }
+        }
+
+        let mut door_slots = Vec::new();
+        for (dx, dy) in [(0, -3), (0, 3), (-3, 0), (3, 0)] {
+            let nx = ibx + dx;
+            let ny = iby + dy;
+            if nx >= 0 && ny >= 0 && nx < w && ny < h {
+                door_slots.push((nx as usize, ny as usize));
+            }
+        }
+        if post_victory {
+            for (dx, dy) in [(0, -5), (0, 5), (-5, 0), (5, 0)] {
+                let nx = ibx + dx;
+                let ny = iby + dy;
+                if nx >= 0 && ny >= 0 && nx < w && ny < h {
+                    door_slots.push((nx as usize, ny as usize));
+                }
+            }
+        }
+
+        let mut wall_slots = Vec::new();
+        let max_ring = if post_victory { 5 } else { 3 };
+        for ring in [3i32, 5i32] {
+            if ring > max_ring {
+                break;
+            }
+            for dy in -ring..=ring {
+                for dx in -ring..=ring {
+                    if dx.abs().max(dy.abs()) != ring {
+                        continue;
+                    }
+                    if dx == 0 || dy == 0 {
+                        continue;
+                    }
+                    let nx = ibx + dx;
+                    let ny = iby + dy;
+                    if nx >= 0 && ny >= 0 && nx < w && ny < h {
+                        wall_slots.push((nx as usize, ny as usize));
+                    }
+                }
+            }
+        }
+
+        let mut turrets = 0usize;
+        let mut reactors = 0usize;
+        let mut doors = 0usize;
+        for b in &self.buildings {
+            if !b.alive || b.owner != p_idx {
+                continue;
+            }
+            match b.kind {
+                BuildingKind::Turret => turrets += 1,
+                BuildingKind::Reactor => reactors += 1,
+                BuildingKind::Door => doors += 1,
+                BuildingKind::Wall => {}
+            }
+        }
+        let power_cap = reactors * REACTOR_POWER;
+        let power_used = turrets * TURRET_POWER_COST;
+
+        let target_turrets = if post_victory {
+            8
+        } else {
+            match pers {
+                AiPersonality::Balanced => 3,
+                _ => 2,
+            }
+        };
+        let target_reactors = ((target_turrets + REACTOR_POWER - 1) / REACTOR_POWER).max(1);
+
+        let mut choice: Option<(BuildingKind, (usize, usize), String)> = None;
+
+        if (power_used >= power_cap && (turrets < target_turrets || power_used > power_cap))
+            && reactors < target_reactors
+            && spendable >= REACTOR_COST
+        {
+            if let Some(&tile) = reactor_slots
+                .iter()
+                .find(|&&t| self.is_tile_clear_for_building(t))
+            {
+                choice = Some((
+                    BuildingKind::Reactor,
+                    tile,
+                    format!(
+                        "Built Reactor at ({},{}) [power {}->{}]",
+                        tile.0,
+                        tile.1,
+                        power_cap,
+                        power_cap + REACTOR_POWER
+                    ),
+                ));
+            }
+        }
+
+        if choice.is_none()
+            && turrets < target_turrets
+            && power_used + TURRET_POWER_COST <= power_cap
+            && spendable >= TURRET_COST
+        {
+            if let Some(&tile) = turret_slots
+                .iter()
+                .find(|&&t| self.is_tile_clear_for_building(t))
+            {
+                choice = Some((
+                    BuildingKind::Turret,
+                    tile,
+                    format!(
+                        "Built Turret at ({},{}) [pwr {}/{}]",
+                        tile.0,
+                        tile.1,
+                        power_used + TURRET_POWER_COST,
+                        power_cap
+                    ),
+                ));
+            }
+        }
+
+        if choice.is_none()
+            && (turrets >= 1 || soldiers >= 2 || enemy_near_base)
+            && spendable >= DOOR_COST
+        {
+            if let Some(&tile) = door_slots
+                .iter()
+                .find(|&&t| self.is_tile_clear_for_building(t))
+            {
+                choice = Some((
+                    BuildingKind::Door,
+                    tile,
+                    format!("Built Door at ({},{})", tile.0, tile.1),
+                ));
+            }
+        }
+
+        let open_doors = door_slots
+            .iter()
+            .any(|&t| self.grid.is_passable(t.0, t.1) && !self.grid.is_occupied(t.0, t.1));
+        if choice.is_none()
+            && (doors >= 1 || !open_doors)
+            && (soldiers >= 2 || turrets >= 1)
+            && spendable >= WALL_COST
+        {
+            if let Some(&tile) = wall_slots
+                .iter()
+                .find(|&&t| self.is_tile_clear_for_building(t))
+            {
+                choice = Some((
+                    BuildingKind::Wall,
+                    tile,
+                    format!("Built Wall at ({},{})", tile.0, tile.1),
+                ));
+            }
+        }
+
+        if let Some((kind, tile, msg)) = choice {
+            let cost = kind.cost();
+            if self.place_building(p_idx, kind, tile) {
+                self.players[p_idx].resources -= cost;
+                self.players[p_idx].fort_cooldown = match kind {
+                    BuildingKind::Wall => 1.2,
+                    BuildingKind::Door => 1.6,
+                    BuildingKind::Turret | BuildingKind::Reactor => 2.5,
+                };
+                self.push_decision(p_idx, DecisionCategory::Build, msg);
             }
         }
     }
@@ -1041,7 +1484,7 @@ impl GameState {
         for y in 0..self.grid.height {
             for x in 0..self.grid.width {
                 let idx = self.grid.idx(x, y);
-                if self.grid.rocks[idx] {
+                if self.grid.rocks[idx] || self.grid.is_occupied(x, y) {
                     continue;
                 }
                 let res = self.grid.resources[idx];
@@ -1086,7 +1529,7 @@ impl GameState {
         for y in min_edge..self.grid.height.saturating_sub(min_edge) {
             for x in min_edge..self.grid.width.saturating_sub(min_edge) {
                 let idx = self.grid.idx(x, y);
-                if self.grid.rocks[idx] {
+                if self.grid.rocks[idx] || self.grid.is_occupied(x, y) {
                     continue;
                 }
                 let res = self.grid.resources[idx];
@@ -1202,7 +1645,7 @@ impl GameState {
             WorkerState::Seeking => {
                 if self.units[i].repath_timer <= 0.0 {
                     if let Some(target) = self.find_best_resource_tile(owner, i, wx, wy) {
-                        if let Some(path) = self.grid.find_path(cur_tile, target) {
+                        if let Some(path) = self.grid.find_path_for(cur_tile, target, owner) {
                             let res = self.grid.resources[self.grid.idx(target.0, target.1)];
                             self.units[i].path = path;
                             self.units[i].worker_state = WorkerState::Mining(target.0, target.1);
@@ -1261,7 +1704,7 @@ impl GameState {
                 } else {
                     if self.units[i].path.is_empty() && self.units[i].repath_timer <= 0.0 {
                         self.units[i].repath_timer = 0.7;
-                        if let Some(path) = self.grid.find_path(cur_tile, (tx, ty)) {
+                        if let Some(path) = self.grid.find_path_for(cur_tile, (tx, ty), owner) {
                             self.units[i].path = path;
                         } else {
                             self.units[i].worker_state = WorkerState::Seeking;
@@ -1291,7 +1734,7 @@ impl GameState {
                 } else {
                     if self.units[i].path.is_empty() && self.units[i].repath_timer <= 0.0 {
                         self.units[i].repath_timer = 0.7;
-                        if let Some(path) = self.grid.find_path(cur_tile, base_tile) {
+                        if let Some(path) = self.grid.find_path_for(cur_tile, base_tile, owner) {
                             self.units[i].path = path;
                         }
                     }
@@ -1397,8 +1840,8 @@ impl GameState {
             } else {
                 attack_range
             };
-            let has_los =
-                target_kind == UnitKind::Plane || self.grid.has_line_of_sight(ux, uy, tx, ty);
+            let has_los = target_kind == UnitKind::Plane
+                || self.grid.has_line_of_sight_for(ux, uy, tx, ty, owner, None);
 
             if dist <= effective_range && has_los {
                 if self.units[i].attack_cooldown <= 0.0 {
@@ -1417,10 +1860,47 @@ impl GameState {
                 }
                 return;
             } else {
-                move_goal = Some((
+                let goal_tile = (
                     (tx as usize).min(self.grid.width - 1),
                     (ty as usize).min(self.grid.height - 1),
-                ));
+                );
+                let cur_tile = (
+                    (ux as usize).min(self.grid.width - 1),
+                    (uy as usize).min(self.grid.height - 1),
+                );
+                if self.grid.find_path_for(cur_tile, goal_tile, owner).is_some() {
+                    move_goal = Some(goal_tile);
+                } else if let Some((b_idx, b_tile, b_dist)) =
+                    self.find_nearest_enemy_building(owner, ux, uy, target_owner)
+                {
+                    let bfx = b_tile.0 as f32 + 0.5;
+                    let bfy = b_tile.1 as f32 + 0.5;
+                    if b_dist <= attack_range + 0.45
+                        && self
+                            .grid
+                            .has_line_of_sight_for(ux, uy, bfx, bfy, owner, Some(b_tile))
+                    {
+                        if self.units[i].attack_cooldown <= 0.0 {
+                            self.units[i].attack_cooldown = 0.72;
+                            actions.push(SimAction::DamageBuilding {
+                                building_idx: b_idx,
+                                attacker_idx: owner,
+                                dmg,
+                            });
+                            actions.push(SimAction::SpawnLaser {
+                                x1: ux,
+                                y1: uy,
+                                x2: bfx,
+                                y2: bfy,
+                                color: self.players[owner].color,
+                            });
+                        }
+                        return;
+                    }
+                    move_goal = self.find_adjacent_walkable_tile(b_tile, owner, ux, uy);
+                } else {
+                    move_goal = Some(goal_tile);
+                }
             }
         } else if let Some((target_p, dist)) = best_base {
             let (bx, by) = self.players[target_p].base_tile;
@@ -1446,7 +1926,7 @@ impl GameState {
             } else {
                 let bfx = bx as f32 + 0.5;
                 let bfy = by as f32 + 0.5;
-                let has_los = self.grid.has_line_of_sight(ux, uy, bfx, bfy);
+                let has_los = self.grid.has_line_of_sight_for(ux, uy, bfx, bfy, owner, None);
                 if dist <= attack_range + 0.45 && has_los {
                     if self.units[i].decision_cooldown <= 0.0 {
                         self.units[i].decision_cooldown = 6.5;
@@ -1478,23 +1958,66 @@ impl GameState {
                     }
                     return;
                 } else {
-                    if self.units[i].last_target_tag != 3 && self.units[i].decision_cooldown <= 0.0
-                    {
-                        self.units[i].last_target_tag = 3;
-                        self.units[i].decision_cooldown = 8.5;
-                        actions.push(SimAction::LogDecision {
-                            player_idx: owner,
-                            category: DecisionCategory::Combat,
-                            message: format!(
-                                "Assaulting {} base (d={:.1}, HP {:.0}/{:.0})",
-                                faction_short_name(target_p),
-                                dist,
-                                self.players[target_p].base_hp,
-                                self.players[target_p].base_max_hp
-                            ),
-                        });
+                    let cur_tile = (
+                        (ux as usize).min(self.grid.width - 1),
+                        (uy as usize).min(self.grid.height - 1),
+                    );
+                    let blocked_by_fort = self
+                        .grid
+                        .find_path_for(cur_tile, (bx, by), owner)
+                        .is_none();
+                    let nearby_b = self.find_nearest_enemy_building(owner, ux, uy, target_p);
+
+                    if let Some((b_idx, b_tile, b_dist)) = nearby_b {
+                        let bfx = b_tile.0 as f32 + 0.5;
+                        let bfy = b_tile.1 as f32 + 0.5;
+                        if (blocked_by_fort || b_dist <= attack_range + 0.45)
+                            && b_dist <= attack_range + 0.45
+                            && self
+                                .grid
+                                .has_line_of_sight_for(ux, uy, bfx, bfy, owner, Some(b_tile))
+                        {
+                            if self.units[i].attack_cooldown <= 0.0 {
+                                self.units[i].attack_cooldown = 0.72;
+                                actions.push(SimAction::DamageBuilding {
+                                    building_idx: b_idx,
+                                    attacker_idx: owner,
+                                    dmg,
+                                });
+                                actions.push(SimAction::SpawnLaser {
+                                    x1: ux,
+                                    y1: uy,
+                                    x2: bfx,
+                                    y2: bfy,
+                                    color: self.players[owner].color,
+                                });
+                            }
+                            return;
+                        } else if blocked_by_fort {
+                            move_goal = self.find_adjacent_walkable_tile(b_tile, owner, ux, uy);
+                        }
                     }
-                    move_goal = Some((bx, by));
+
+                    if move_goal.is_none() {
+                        if self.units[i].last_target_tag != 3
+                            && self.units[i].decision_cooldown <= 0.0
+                        {
+                            self.units[i].last_target_tag = 3;
+                            self.units[i].decision_cooldown = 8.5;
+                            actions.push(SimAction::LogDecision {
+                                player_idx: owner,
+                                category: DecisionCategory::Combat,
+                                message: format!(
+                                    "Assaulting {} base (d={:.1}, HP {:.0}/{:.0})",
+                                    faction_short_name(target_p),
+                                    dist,
+                                    self.players[target_p].base_hp,
+                                    self.players[target_p].base_max_hp
+                                ),
+                            });
+                        }
+                        move_goal = Some((bx, by));
+                    }
                 }
             }
         }
@@ -1506,12 +2029,73 @@ impl GameState {
             );
             if self.units[i].path.is_empty() || self.units[i].repath_timer <= 0.0 {
                 self.units[i].repath_timer = 0.65;
-                if let Some(path) = self.grid.find_path(cur_tile, goal) {
+                if let Some(path) = self.grid.find_path_for(cur_tile, goal, owner) {
                     self.units[i].path = path;
                 }
             }
             self.move_unit_along_path(i, speed, dt);
         }
+    }
+
+    fn find_nearest_enemy_building(
+        &self,
+        attacker_owner: usize,
+        ux: f32,
+        uy: f32,
+        preferred_owner: usize,
+    ) -> Option<(usize, (usize, usize), f32)> {
+        let mut best: Option<(usize, (usize, usize), f32, f32)> = None;
+        for (idx, b) in self.buildings.iter().enumerate() {
+            if !b.alive || b.owner == attacker_owner || !self.players[b.owner].alive {
+                continue;
+            }
+            let bx = b.tile.0 as f32 + 0.5;
+            let by = b.tile.1 as f32 + 0.5;
+            let d = ((bx - ux).powi(2) + (by - uy).powi(2)).sqrt();
+            let mut score = d;
+            if b.owner == preferred_owner {
+                score *= 0.85;
+            }
+            if matches!(b.kind, BuildingKind::Turret | BuildingKind::Reactor) {
+                score -= 0.4;
+            }
+            if best.map_or(true, |(_, _, _, bs)| score < bs) {
+                best = Some((idx, b.tile, d, score));
+            }
+        }
+        best.map(|(i, t, d, _)| (i, t, d))
+    }
+
+    fn find_adjacent_walkable_tile(
+        &self,
+        target: (usize, usize),
+        owner: usize,
+        ux: f32,
+        uy: f32,
+    ) -> Option<(usize, usize)> {
+        let mut best: Option<((usize, usize), f32)> = None;
+        for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = target.0 as i32 + dx;
+                let ny = target.1 as i32 + dy;
+                if nx < 0 || ny < 0 || nx >= self.grid.width as i32 || ny >= self.grid.height as i32 {
+                    continue;
+                }
+                let tx = nx as usize;
+                let ty = ny as usize;
+                if !self.grid.is_walkable_for(tx, ty, owner) {
+                    continue;
+                }
+                let d = ((tx as f32 + 0.5 - ux).powi(2) + (ty as f32 + 0.5 - uy).powi(2)).sqrt();
+                if best.map_or(true, |(_, bd)| d < bd) {
+                    best = Some(((tx, ty), d));
+                }
+            }
+        }
+        best.map(|(t, _)| t)
     }
 
     fn update_plane(&mut self, i: usize, dt: f32, actions: &mut Vec<SimAction>) {
@@ -1751,7 +2335,7 @@ impl GameState {
                     return;
                 }
 
-                let mut candidate: Option<(usize, f32)> = None;
+                let mut candidate: Option<(usize, f32, f32)> = None;
                 for (j, other) in self.units.iter().enumerate() {
                     if j == i || !other.alive || other.owner != owner {
                         continue;
@@ -1770,14 +2354,20 @@ impl GameState {
                     let d_plane = ((other.x - ux).powi(2) + (other.y - uy).powi(2)).sqrt();
                     let d_target =
                         ((other.x - target_x).powi(2) + (other.y - target_y).powi(2)).sqrt();
+                    let score = d_plane
+                        + if other.kind == UnitKind::Worker {
+                            other.carrying * 0.35
+                        } else {
+                            0.0
+                        };
                     if d_plane < 12.0 && d_target > 6.5 {
-                        if candidate.map_or(true, |(_, bd)| d_plane < bd) {
-                            candidate = Some((j, d_plane));
+                        if candidate.map_or(true, |(_, _, bs)| score < bs) {
+                            candidate = Some((j, d_plane, score));
                         }
                     }
                 }
 
-                if let Some((cand_idx, d_plane)) = candidate {
+                if let Some((cand_idx, d_plane, _)) = candidate {
                     let cx = self.units[cand_idx].x;
                     let cy = self.units[cand_idx].y;
                     self.fly_towards(i, cx, cy, speed, dt);
@@ -2086,6 +2676,12 @@ impl GameState {
                 u.alive = false;
             }
         }
+        for b in &mut self.buildings {
+            if b.owner == p_idx && b.alive {
+                b.alive = false;
+                self.grid.set_occupant(b.tile.0, b.tile.1, TileOccupant::Empty);
+            }
+        }
 
         self.push_log(format!("{} ELIMINATED ({})", name, reason), col);
     }
@@ -2097,14 +2693,19 @@ impl GameState {
             .filter(|p| p.alive)
             .map(|p| p.id)
             .collect();
-        if alive.len() == 1 {
+        if alive.len() == 1 && !self.winner_announced {
             let winner_name = self.players[alive[0]].name.clone();
+            self.winner_announced = true;
             self.winner = Some(format!("{} WINS THE ARENA!", winner_name));
             self.push_log(
-                format!("VICTORY: {} is the last AI standing!", winner_name),
+                format!(
+                    "VICTORY: {} is the last AI standing! (continues)",
+                    winner_name
+                ),
                 Color::from_rgba(120, 255, 140, 255),
             );
-        } else if alive.is_empty() {
+        } else if alive.is_empty() && !self.winner_announced {
+            self.winner_announced = true;
             self.winner = Some("MUTUAL ANNIHILATION (DRAW)".to_string());
             self.push_log(
                 "All AIs were eliminated simultaneously!".to_string(),
@@ -2124,6 +2725,7 @@ mod tests {
             height: map_size,
             resources: vec![MAX_TILE_RESOURCE; map_size * map_size],
             rocks: vec![false; map_size * map_size],
+            occupants: vec![TileOccupant::Empty; map_size * map_size],
         };
         let _ = &mut grid;
         let mut players = Vec::new();
@@ -2144,6 +2746,7 @@ mod tests {
                 total_mined: 0.0,
                 total_tribute_sent: 0.0,
                 build_cooldown: 0.0,
+                fort_cooldown: 0.0,
                 emergency_worker_cooldown: 0.0,
                 plane_rebuild_cooldown: 0.0,
                 urgent_logged_cycle: 0,
@@ -2154,6 +2757,8 @@ mod tests {
                 hp_mult: 1.0,
                 dmg_mult: 1.0,
                 speed_mult: 1.0,
+                power_produced: 0,
+                power_used: 0,
             });
         }
         let (q, step) = quota_for_map(map_size);
@@ -2163,6 +2768,7 @@ mod tests {
             grid,
             players,
             units: Vec::new(),
+            buildings: Vec::new(),
             effects: Vec::new(),
             logs: VecDeque::new(),
             event_copy_timer: 0.0,
@@ -2177,6 +2783,7 @@ mod tests {
             sim_speed: 1.0,
             paused: false,
             winner: None,
+            winner_announced: false,
             cam_x: 0.0,
             cam_y: 0.0,
             tile_px: 16.0,
@@ -2290,5 +2897,151 @@ mod tests {
         st.grant_unique_reward(0, 60.0);
         assert!((st.players[0].base_max_hp - 700.0).abs() < 0.01);
         assert!((st.players[0].base_hp - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn wall_blocks_enemy_projectiles_and_door_allows_owner_only() {
+        let mut st = test_state(20, 2);
+        assert!(st.place_building(0, BuildingKind::Wall, (5, 5)));
+        assert!(st.place_building(0, BuildingKind::Door, (5, 6)));
+
+        // Owner passes through own door, blocked by wall
+        assert!(st.grid.is_walkable_for(5, 6, 0));
+        assert!(!st.grid.is_walkable_for(5, 5, 0));
+        // Enemy blocked by both wall and door
+        assert!(!st.grid.is_walkable_for(5, 6, 1));
+        assert!(!st.grid.is_walkable_for(5, 5, 1));
+
+        // Enemy projectile blocked by wall, friendly projectile passes
+        assert!(!st.grid.has_line_of_sight_for(3.5, 5.5, 7.5, 5.5, 1, None));
+        assert!(st.grid.has_line_of_sight_for(3.5, 5.5, 7.5, 5.5, 0, None));
+    }
+
+    #[test]
+    fn turret_requires_reactor_power_to_fire() {
+        let mut st = test_state(20, 2);
+        assert!(st.place_building(0, BuildingKind::Turret, (5, 5)));
+        st.units.push(GameState::make_unit(1, UnitKind::Soldier, 7.5, 5.5, 1.0));
+        let start_hp = st.units[0].hp;
+
+        // No reactor -> turret stays offline and does not fire
+        st.step_simulation(0.1);
+        assert!(!st.buildings[0].powered);
+        assert!((st.units[0].hp - start_hp).abs() < 0.01);
+
+        // Add reactor -> turret powers on and damages enemy
+        assert!(st.place_building(0, BuildingKind::Reactor, (4, 5)));
+        st.step_simulation(0.1);
+        assert!(st.buildings[0].powered);
+        assert!(st.units[0].hp < start_hp);
+    }
+
+    #[test]
+    fn simulation_continues_after_victory() {
+        let mut st = test_state(20, 2);
+        st.players[1].alive = false;
+        st.check_winner();
+        assert!(st.winner.is_some());
+        let log_count = st.logs.len();
+        let t0 = st.sim_time;
+
+        // Simulation must keep advancing and not duplicate the victory log
+        st.advance_simulation(0.05);
+        assert!(st.sim_time > t0);
+        assert_eq!(st.logs.len(), log_count);
+    }
+
+    #[test]
+    fn mining_drop_workers_seek_resources_even_with_partial_cargo() {
+        let mut st = test_state(28, 2);
+        let mut plane = GameState::make_unit(0, UnitKind::Plane, 15.5, 15.5, 1.0);
+        plane.cargo = vec![
+            CargoUnit { kind: UnitKind::Worker, hp: 45.0, max_hp: 45.0, carrying: 0.0 },
+            CargoUnit { kind: UnitKind::Worker, hp: 45.0, max_hp: 45.0, carrying: 5.0 },
+            CargoUnit { kind: UnitKind::Worker, hp: 45.0, max_hp: 45.0, carrying: 11.0 },
+        ];
+        plane.plane_state = PlaneState::InTransit {
+            mission: PlaneMission::Mining,
+            target_x: 15.5,
+            target_y: 15.5,
+        };
+        st.units.push(plane);
+
+        st.step_simulation(0.05);
+        let dropped_workers: Vec<&Unit> = st
+            .units
+            .iter()
+            .filter(|u| u.alive && u.owner == 0 && u.kind == UnitKind::Worker)
+            .collect();
+        assert_eq!(dropped_workers.len(), 3);
+        for w in dropped_workers {
+            assert_eq!(
+                w.worker_state,
+                WorkerState::Seeking,
+                "worker dropped for mining with carrying={} should seek, not walk home",
+                w.carrying
+            );
+        }
+    }
+
+    #[test]
+    fn ai_builds_fortifications_before_soldier_cap() {
+        let mut st = test_state(28, 2);
+        st.cycle_number = 2;
+        st.cycle_timer = 30.0; // no urgent reserve
+        st.players[0].resources = 250.0;
+        let (bx, by) = st.players[0].base_tile;
+        for _ in 0..3 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        }
+        for _ in 0..2 {
+            st.units.push(GameState::make_unit(0, UnitKind::Soldier, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        }
+
+        st.update_ai_production(0.05);
+        let built_forts = st.buildings.iter().filter(|b| b.alive && b.owner == 0).count();
+        assert!(built_forts >= 1, "AI should build fortifications before hitting 18 soldiers");
+    }
+
+    #[test]
+    fn post_victory_ai_keeps_building_units_and_outer_fortifications() {
+        let mut st = test_state(38, 2);
+        st.players[1].alive = false;
+        st.players[0].base_tile = (18, 18);
+        st.check_winner();
+        assert!(st.winner_announced);
+        st.cycle_timer = 30.0;
+        st.players[0].resources = 600.0;
+        st.players[0].build_cooldown = 0.0;
+        st.players[0].fort_cooldown = 0.0;
+
+        for _ in 0..5 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, 18.5, 18.5, 1.0));
+        }
+        for _ in 0..18 {
+            st.units.push(GameState::make_unit(0, UnitKind::Soldier, 18.5, 18.5, 1.0));
+        }
+        for _ in 0..2 {
+            st.units.push(GameState::make_unit(0, UnitKind::Plane, 18.5, 18.5, 1.0));
+        }
+        // Fill inner reactor and turret slots
+        for t in [(16, 17), (20, 19)] {
+            assert!(st.place_building(0, BuildingKind::Reactor, t));
+        }
+        for t in [(16, 16), (20, 16), (16, 20), (20, 20)] {
+            assert!(st.place_building(0, BuildingKind::Turret, t));
+        }
+
+        st.update_ai_production(0.05);
+        assert!(
+            st.count_units().1[0] > 18 || st.count_units().2[0] > 2,
+            "winner should keep building units past match cap"
+        );
+        let reactors = st
+            .buildings
+            .iter()
+            .filter(|b| b.alive && b.owner == 0 && b.kind == BuildingKind::Reactor)
+            .count();
+        assert!(reactors >= 3, "winner should expand outer reactors after victory");
     }
 }

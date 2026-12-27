@@ -7,6 +7,19 @@ pub const WORKER_COST: f32 = 25.0;
 pub const SOLDIER_COST: f32 = 45.0;
 pub const PLANE_COST: f32 = 75.0;
 pub const PLANE_CAPACITY: usize = 3;
+pub const WALL_COST: f32 = 15.0;
+pub const DOOR_COST: f32 = 20.0;
+pub const TURRET_COST: f32 = 55.0;
+pub const REACTOR_COST: f32 = 65.0;
+pub const WALL_HP: f32 = 260.0;
+pub const DOOR_HP: f32 = 200.0;
+pub const TURRET_HP: f32 = 180.0;
+pub const REACTOR_HP: f32 = 220.0;
+pub const REACTOR_POWER: usize = 2;
+pub const TURRET_POWER_COST: usize = 1;
+pub const TURRET_RANGE: f32 = 5.2;
+pub const TURRET_DAMAGE: f32 = 18.0;
+pub const TURRET_FIRE_COOLDOWN: f32 = 0.85;
 pub const PLANE_LOW_HP_RATIO: f32 = 0.30;
 pub const PLANE_SAFE_HP_RATIO: f32 = 0.75;
 pub const PLANE_REPAIR_DURATION: f32 = 8.0;
@@ -156,8 +169,64 @@ impl RewardKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BuildingKind {
+    Wall,
+    Door,
+    Turret,
+    Reactor,
+}
+
+impl BuildingKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            BuildingKind::Wall => "Wall",
+            BuildingKind::Door => "Door",
+            BuildingKind::Turret => "Turret",
+            BuildingKind::Reactor => "Reactor",
+        }
+    }
+
+    pub fn max_hp(&self) -> f32 {
+        match self {
+            BuildingKind::Wall => WALL_HP,
+            BuildingKind::Door => DOOR_HP,
+            BuildingKind::Turret => TURRET_HP,
+            BuildingKind::Reactor => REACTOR_HP,
+        }
+    }
+
+    pub fn cost(&self) -> f32 {
+        match self {
+            BuildingKind::Wall => WALL_COST,
+            BuildingKind::Door => DOOR_COST,
+            BuildingKind::Turret => TURRET_COST,
+            BuildingKind::Reactor => REACTOR_COST,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TileOccupant {
+    Empty,
+    Building { owner: usize, kind: BuildingKind },
+}
+
+#[derive(Clone, Debug)]
+pub struct Building {
+    pub owner: usize,
+    pub kind: BuildingKind,
+    pub tile: (usize, usize),
+    pub alive: bool,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub attack_cooldown: f32,
+    pub powered: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DecisionCategory {
     Production,
+    Build,
     Tribute,
     Combat,
     Mining,
@@ -168,6 +237,7 @@ impl DecisionCategory {
     pub fn tag(&self) -> &'static str {
         match self {
             DecisionCategory::Production => "PROD",
+            DecisionCategory::Build => "BLD",
             DecisionCategory::Tribute => "TRIB",
             DecisionCategory::Combat => "CMBT",
             DecisionCategory::Mining => "MINE",
@@ -178,6 +248,7 @@ impl DecisionCategory {
     pub fn color(&self) -> Color {
         match self {
             DecisionCategory::Production => Color::from_rgba(125, 200, 255, 255),
+            DecisionCategory::Build => Color::from_rgba(165, 225, 255, 255),
             DecisionCategory::Tribute => GOLD,
             DecisionCategory::Combat => Color::from_rgba(255, 120, 110, 255),
             DecisionCategory::Mining => Color::from_rgba(120, 235, 155, 255),
@@ -188,6 +259,7 @@ impl DecisionCategory {
     pub fn from_tag(tag: &str) -> Option<Self> {
         match tag {
             "PROD" => Some(DecisionCategory::Production),
+            "BLD" => Some(DecisionCategory::Build),
             "TRIB" => Some(DecisionCategory::Tribute),
             "CMBT" => Some(DecisionCategory::Combat),
             "MINE" => Some(DecisionCategory::Mining),
@@ -196,9 +268,10 @@ impl DecisionCategory {
         }
     }
 
-    pub fn all() -> [DecisionCategory; 5] {
+    pub fn all() -> [DecisionCategory; 6] {
         [
             DecisionCategory::Production,
+            DecisionCategory::Build,
             DecisionCategory::Tribute,
             DecisionCategory::Combat,
             DecisionCategory::Mining,
@@ -261,6 +334,7 @@ pub struct Player {
     pub total_mined: f32,
     pub total_tribute_sent: f32,
     pub build_cooldown: f32,
+    pub fort_cooldown: f32,
     pub emergency_worker_cooldown: f32,
     pub plane_rebuild_cooldown: f32,
     pub urgent_logged_cycle: u32,
@@ -271,6 +345,8 @@ pub struct Player {
     pub hp_mult: f32,
     pub dmg_mult: f32,
     pub speed_mult: f32,
+    pub power_produced: usize,
+    pub power_used: usize,
 }
 
 pub struct Unit {
@@ -319,6 +395,11 @@ pub enum SimAction {
     DamageUnit { target_idx: usize, dmg: f32 },
     DamageBase {
         player_idx: usize,
+        attacker_idx: usize,
+        dmg: f32,
+    },
+    DamageBuilding {
+        building_idx: usize,
         attacker_idx: usize,
         dmg: f32,
     },
