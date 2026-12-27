@@ -1,5 +1,7 @@
+use crate::tpp::{TppAirMode, TppScript};
 use macroquad::prelude::*;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 pub const MAX_TILE_RESOURCE: f32 = 100.0;
 pub const BASE_CYCLE_DURATION: f32 = 35.0;
@@ -62,6 +64,7 @@ pub fn quota_for_map(map_size: usize) -> (f32, f32) {
 pub enum AppScreen {
     Menu,
     Simulation,
+    Benchmark,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -558,11 +561,18 @@ pub struct Player {
     pub power_used: usize,
     pub house_income_rate: f32,
     pub mining_danger_zones: Vec<(f32, f32, f32)>,
+    pub custom_script: Option<Arc<TppScript>>,
+    pub custom_air_mode: TppAirMode,
+    pub custom_bonus_override: Option<f32>,
 }
 
 impl Player {
-    pub fn short_name(&self) -> &'static str {
-        self.profile.short_name
+    pub fn short_name(&self) -> &str {
+        if let Some(ref script) = self.custom_script {
+            &script.name
+        } else {
+            self.profile.short_name
+        }
     }
 }
 

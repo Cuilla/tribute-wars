@@ -1,15 +1,18 @@
+mod benchmark;
 mod game;
 mod grid;
 mod log_window;
 mod render;
 mod rng;
+mod tpp;
 mod types;
 mod ui;
 
+use benchmark::BenchmarkState;
 use game::GameState;
 use macroquad::prelude::*;
 use types::{AppScreen, GameConfig, SidebarAction};
-use ui::draw_setup_menu;
+use ui::{draw_setup_menu, MenuAction};
 
 fn game_window_conf() -> Conf {
     Conf {
@@ -39,15 +42,21 @@ async fn run_game() {
         selected_factions: vec![0, 1, 2, 3],
     };
     let mut game: Option<GameState> = None;
+    let mut bench: Option<BenchmarkState> = None;
 
     loop {
         match screen {
-            AppScreen::Menu => {
-                if let Some(new_game) = draw_setup_menu(&mut cfg) {
+            AppScreen::Menu => match draw_setup_menu(&mut cfg) {
+                MenuAction::StartSimulation(new_game) => {
                     game = Some(new_game);
                     screen = AppScreen::Simulation;
                 }
-            }
+                MenuAction::OpenBenchmark => {
+                    bench = Some(BenchmarkState::new());
+                    screen = AppScreen::Benchmark;
+                }
+                MenuAction::None => {}
+            },
             AppScreen::Simulation => {
                 if let Some(ref mut g) = game {
                     let dt = get_frame_time().min(0.05);
@@ -62,6 +71,15 @@ async fn run_game() {
                             g.restart();
                         }
                         SidebarAction::None => {}
+                    }
+                }
+            }
+            AppScreen::Benchmark => {
+                if let Some(ref mut b) = bench {
+                    let dt = get_frame_time().min(0.05);
+                    if b.draw(dt) {
+                        bench = None;
+                        screen = AppScreen::Menu;
                     }
                 }
             }

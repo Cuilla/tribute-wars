@@ -1,10 +1,12 @@
 use crate::grid::Grid;
 use crate::log_window::LogWindowHandle;
 use crate::rng::SeededRng;
+use crate::tpp::{TppAirMode, TppContext, TppScript};
 use crate::types::*;
 use macroquad::miniquad::window::clipboard_set;
 use macroquad::prelude::*;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub struct GameState {
     pub seed: u64,
@@ -53,11 +55,44 @@ impl GameState {
         Self::new_with_log_window(seed, map_size, &roster, LogWindowHandle::new())
     }
 
+    pub fn new_for_benchmark(
+        seed: u64,
+        map_size: usize,
+        entries: &[(usize, Option<Arc<TppScript>>)],
+    ) -> Self {
+        let fids: Vec<usize> = entries.iter().map(|(fid, _)| *fid).collect();
+        let mut st = Self::new_internal(seed, map_size, &fids, LogWindowHandle::detached(), true);
+        for (i, (_, script_opt)) in entries.iter().enumerate() {
+            if let Some(script) = script_opt {
+                st.players[i].profile = script.profile;
+                st.players[i].name = script.name.clone();
+                st.players[i].color = script.color;
+                st.players[i].personality = script.profile.personality;
+                st.players[i].custom_script = Some(Arc::clone(script));
+            }
+        }
+        st
+    }
+
+    pub fn step_headless(&mut self, dt: f32) {
+        self.step_simulation(dt);
+    }
+
     fn new_with_log_window(
         seed: u64,
         map_size: usize,
         selected_factions: &[usize],
+        log_window: LogWindowHandle,
+    ) -> Self {
+        Self::new_internal(seed, map_size, selected_factions, log_window, false)
+    }
+
+    fn new_internal(
+        seed: u64,
+        map_size: usize,
+        selected_factions: &[usize],
         mut log_window: LogWindowHandle,
+        headless: bool,
     ) -> Self {
         let num_players = selected_factions.len();
         let mut rng = SeededRng::new(seed);
@@ -162,6 +197,9 @@ impl GameState {
                 power_used: 0,
                 house_income_rate: 0.0,
                 mining_danger_zones: Vec::new(),
+                custom_script: None,
+                custom_air_mode: TppAirMode::Auto,
+                custom_bonus_override: None,
             };
 
             units.push(Self::make_unit(
@@ -176,7 +214,9 @@ impl GameState {
         }
 
         let (initial_quota, quota_step) = quota_for_map(map_size);
-        log_window.reset(seed, map_size, selected_factions);
+        if !headless {
+            log_window.reset(seed, map_size, selected_factions);
+        }
 
         let mut state = Self {
             seed,
@@ -208,22 +248,26 @@ impl GameState {
             dragging: false,
             last_mouse: (0.0, 0.0),
         };
-        state.reset_camera();
-        state.push_log(
-            format!(
-                "Simulation started! Seed: {} | Map: {}x{} | {} AIs",
-                seed, map_size, map_size, num_players
-            ),
-            Color::from_rgba(180, 220, 255, 255),
-        );
-        for i in 0..num_players {
-            let arch = state.players[i].profile.archetype;
-            let pers = state.players[i].personality.label();
-            state.push_decision(
-                i,
-                DecisionCategory::Production,
-                format!("Spawned with 1 Worker ({} / {})", arch, pers),
+        if !headless {
+            state.reset_camera();
+        }
+        if !headless {
+            state.push_log(
+                format!(
+                    "Simulation started! Seed: {} | Map: {}x{} | {} AIs",
+                    seed, map_size, map_size, num_players
+                ),
+                Color::from_rgba(180, 220, 255, 255),
             );
+            for i in 0..num_players {
+                let arch = state.players[i].profile.archetype;
+                let pers = state.players[i].personality.label();
+                state.push_decision(
+                    i,
+                    DecisionCategory::Production,
+                    format!("Spawned with 1 Worker ({} / {})", arch, pers),
+                );
+            }
         }
         state
     }
@@ -614,7 +658,7 @@ impl GameState {
                         let hp = self.players[player_idx].base_hp;
                         let max_hp = self.players[player_idx].base_max_hp;
                         let pct = ((hp / max_hp) * 100.0).ceil() as u8;
-                        let attacker_name = self.players[attacker_idx].short_name();
+                        let attacker_name = self.players[attacker_idx].short_name().to_string();
 
                         if hp <= 0.0 {
                             self.push_decision(
@@ -1111,6 +1155,142 @@ impl GameState {
             let extra_worker_cap = target_workers + 2;
             let target_planes = profile.target_planes;
             let worker_soldier_slack = if quiet_map || high_quota { 2 } else { 1 };
+
+            if let Some(script) = self.players[p_idx].custom_script.clone() {
+                if !script.rules.is_empty() {
+                    let mut turrets = 0usize;
+                    let mut reactors = 0usize;
+                    let mut walls = 0usize;
+                    let mut doors = 0usize;
+                    let mut houses = 0usize;
+                    for b in &self.buildings {
+                        if !b.alive || b.owner != p_idx {
+                            continue;
+                        }
+                        match b.kind {
+                            BuildingKind::Turret => turrets += 1,
+                            BuildingKind::Reactor => reactors += 1,
+                            BuildingKind::Wall => walls += 1,
+                            BuildingKind::Door => doors += 1,
+                            BuildingKind::House => houses += 1,
+                        }
+                    }
+                    let alive_factions = self.players.iter().filter(|p| p.alive).count();
+                    let mut ctx = TppContext {
+                        cycle: self.cycle_number as f32,
+                        timer: self.cycle_timer,
+                        quota,
+                        res,
+                        spendable,
+                        reserve,
+                        workers: workers as f32,
+                        soldiers: soldiers as f32,
+                        planes: planes as f32,
+                        turrets: turrets as f32,
+                        reactors: reactors as f32,
+                        walls: walls as f32,
+                        doors: doors as f32,
+                        houses: houses as f32,
+                        enemies: enemies_in_10 as f32,
+                        defenders: defenders_in_10 as f32,
+                        enemy_near: enemy_near_base,
+                        base_hp: self.players[p_idx].base_hp,
+                        base_max_hp: self.players[p_idx].base_max_hp,
+                        base_under_attack: base_losing_hp,
+                        rewards: self.players[p_idx].rewards.len() as f32,
+                        quiet: quiet_map,
+                        power_used: self.players[p_idx].power_used as f32,
+                        power_cap: self.players[p_idx].power_produced as f32,
+                        alive_factions: alive_factions as f32,
+                        win_mode: post_victory,
+                        house_income: self.players[p_idx].house_income_rate,
+                        total_mined: self.players[p_idx].total_mined,
+                    };
+                    let dec = script.eval(&mut ctx);
+                    if let Some(b_ov) = dec.bonus_override {
+                        self.players[p_idx].custom_bonus_override = Some(b_ov);
+                    }
+                    if let Some(mode) = dec.air_mode {
+                        self.players[p_idx].custom_air_mode = mode;
+                    }
+                    if can_spawn_unit {
+                        if let Some(ukind) = dec.unit_build {
+                            let cost = match ukind {
+                                UnitKind::Worker => WORKER_COST,
+                                UnitKind::Soldier => SOLDIER_COST,
+                                UnitKind::Plane => PLANE_COST,
+                            };
+                            let cycle_ok = ukind == UnitKind::Worker || can_build_soldiers;
+                            let plane_ok = ukind != UnitKind::Plane
+                                || self.players[p_idx].plane_rebuild_cooldown <= 0.0;
+                            if cycle_ok && plane_ok && self.players[p_idx].resources >= cost {
+                                self.players[p_idx].resources -= cost;
+                                self.players[p_idx].build_cooldown =
+                                    if ukind == UnitKind::Plane { 2.6 } else { 1.9 };
+                                let ox = (self.rng.next_f32() - 0.5) * 0.8;
+                                let oy = (self.rng.next_f32() - 0.5) * 0.8;
+                                let hp_mult = self.players[p_idx].hp_mult;
+                                self.units.push(Self::make_unit(
+                                    p_idx,
+                                    ukind,
+                                    (bx as f32 + 0.5 + ox).clamp(0.5, self.grid.width as f32 - 0.5),
+                                    (by as f32 + 0.5 + oy).clamp(0.5, self.grid.height as f32 - 0.5),
+                                    hp_mult,
+                                ));
+                                self.push_decision(
+                                    p_idx,
+                                    DecisionCategory::Production,
+                                    format!("T++ built {:?}", ukind),
+                                );
+                            }
+                        }
+                    }
+                    if can_build_fort && can_build_soldiers {
+                        if let Some(bkind) = dec.building_build {
+                            let cost = bkind.cost();
+                            if self.players[p_idx].resources >= cost {
+                                let enemy_dir = self.nearest_enemy_dir(p_idx);
+                                let max_r = if post_victory {
+                                    (6 + ((turrets + reactors + walls + doors + houses) / 10)
+                                        as i32)
+                                        .min(14)
+                                } else {
+                                    5
+                                };
+                                if let Some(tile) = self.pick_organic_tile(
+                                    p_idx,
+                                    bkind,
+                                    2,
+                                    max_r,
+                                    enemy_dir,
+                                    post_victory,
+                                ) {
+                                    if self.place_building(p_idx, bkind, tile) {
+                                        self.players[p_idx].resources -= cost;
+                                        self.players[p_idx].fort_cooldown = match bkind {
+                                            BuildingKind::Wall => 1.1,
+                                            BuildingKind::Door => 1.4,
+                                            BuildingKind::House => 1.0,
+                                            BuildingKind::Turret | BuildingKind::Reactor => 2.2,
+                                        };
+                                        self.push_decision(
+                                            p_idx,
+                                            DecisionCategory::Build,
+                                            format!(
+                                                "T++ built {} at ({},{})",
+                                                bkind.name(),
+                                                tile.0,
+                                                tile.1
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
 
             let mut spawn_choice: Option<(UnitKind, f32, String)> = None;
 
@@ -2712,9 +2892,15 @@ impl GameState {
                     }
                 }
 
-                let prefer_assault = self.cycle_timer >= 14.0
-                    && near_soldiers >= self.players[owner].profile.assault_min_soldiers
-                    && near_soldiers >= near_workers.saturating_sub(2);
+                let prefer_assault = match self.players[owner].custom_air_mode {
+                    TppAirMode::Assault => near_soldiers >= 2 && closest_enemy.is_some(),
+                    TppAirMode::Mining => false,
+                    TppAirMode::Auto => {
+                        self.cycle_timer >= 14.0
+                            && near_soldiers >= self.players[owner].profile.assault_min_soldiers
+                            && near_soldiers >= near_workers.saturating_sub(2)
+                    }
+                };
 
                 // First check if distant returning/full workers need a ride back to base
                 let max_carry = 22.0 * self.players[owner].carry_mult;
@@ -3176,7 +3362,10 @@ impl GameState {
                 self.players[p_idx].total_tribute_sent += quota;
 
                 let surplus = self.players[p_idx].resources;
-                let threshold = bonus_min + self.players[p_idx].profile.bonus_threshold_extra;
+                let threshold = bonus_min
+                    + self.players[p_idx]
+                        .custom_bonus_override
+                        .unwrap_or(self.players[p_idx].profile.bonus_threshold_extra);
 
                 if surplus >= threshold {
                     self.players[p_idx].resources -= bonus_min;
@@ -3464,6 +3653,9 @@ mod tests {
                 power_used: 0,
                 house_income_rate: 0.0,
                 mining_danger_zones: Vec::new(),
+                custom_script: None,
+                custom_air_mode: TppAirMode::Auto,
+                custom_bonus_override: None,
             });
         }
         let (q, step) = quota_for_map(map_size);

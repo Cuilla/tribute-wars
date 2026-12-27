@@ -40,7 +40,13 @@ pub fn ui_button(x: f32, y: f32, w: f32, h: f32, label: &str, active: bool) -> b
     hovered && is_mouse_button_pressed(MouseButton::Left)
 }
 
-pub fn draw_setup_menu(cfg: &mut GameConfig) -> Option<GameState> {
+pub enum MenuAction {
+    None,
+    StartSimulation(GameState),
+    OpenBenchmark,
+}
+
+pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
     clear_background(Color::from_rgba(14, 17, 25, 255));
 
     while let Some(c) = get_char_pressed() {
@@ -195,16 +201,19 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> Option<GameState> {
     }
     y += 108.0;
 
-    if ui_button(left + 104.0, y, 280.0, 44.0, "LAUNCH SIMULATION", true)
+    if ui_button(left + 12.0, y, 250.0, 44.0, "LAUNCH SIMULATION", true)
         || is_key_pressed(KeyCode::Enter)
     {
         let seed = cfg.seed_input.parse::<u64>().unwrap_or(0);
-        return Some(GameState::new_with_factions(
+        return MenuAction::StartSimulation(GameState::new_with_factions(
             seed,
             cfg.map_size,
             &cfg.selected_factions,
         ));
     }
+    if ui_button(left + 276.0, y, 200.0, 44.0, "BENCHMARK (T++)", false) {
+        return MenuAction::OpenBenchmark;
+    }
 
-    None
+    MenuAction::None
 }
