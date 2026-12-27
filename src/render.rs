@@ -145,6 +145,43 @@ impl GameState {
                     );
                     draw_circle(cx, cy, (tp * 0.14).max(1.5), WHITE);
                 }
+                BuildingKind::House => {
+                    let pad = tp * 0.14;
+                    let w = tp - pad * 2.0;
+                    let h = tp - pad * 2.0;
+                    // House walls
+                    draw_rectangle(
+                        sx + pad,
+                        sy + pad + h * 0.32,
+                        w,
+                        h * 0.68,
+                        Color::from_rgba(198, 182, 152, 255),
+                    );
+                    draw_rectangle_lines(
+                        sx + pad,
+                        sy + pad + h * 0.32,
+                        w,
+                        h * 0.68,
+                        1.4,
+                        col,
+                    );
+                    // Pitched roof
+                    draw_triangle(
+                        Vec2::new(cx, sy + tp * 0.08),
+                        Vec2::new(sx + pad - 1.0, sy + pad + h * 0.38),
+                        Vec2::new(sx + pad + w + 1.0, sy + pad + h * 0.38),
+                        col,
+                    );
+                    // Warm lit window
+                    let win = (tp * 0.16).max(2.0);
+                    draw_rectangle(
+                        cx - win * 0.5,
+                        sy + pad + h * 0.52,
+                        win,
+                        win,
+                        Color::from_rgba(255, 232, 140, 255),
+                    );
+                }
             }
 
             if b.hp < b.max_hp - 0.5 {
@@ -366,6 +403,7 @@ impl GameState {
                         BuildingKind::Reactor => " [+2 Pwr]",
                         BuildingKind::Door => " [Own Pass]",
                         BuildingKind::Wall => " [Blocks Enemy]",
+                        BuildingKind::House => " [Civic]",
                     };
                     format!(
                         "({}, {}) | {} {}{} {:.0}/{:.0}",

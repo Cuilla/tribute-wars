@@ -47,11 +47,13 @@ Each faction is randomly assigned one of the following strategies:
 - **Tribute Hunter** — accumulates a large reserve in advance to consistently claim rewards for additional tribute.
 
 ### Base Fortifications (Cycle 2+)
+- **Organic Layout** — instead of a rigid square, each AI chooses placement dynamically based on terrain (hugging natural rocks and existing walls), enemy direction (turrets face enemies, reactors shelter behind the base), spacing, and per-faction angular waves.
 - **Wall** (`15`, `260 HP`) — blocks ground movement and blocks enemy projectiles/lasers (friendly units and turrets can shoot out through their own walls).
-- **Door** (`20`, `200 HP`) — built into the cardinal sides of the wall perimeter. Owning AI's units pass through freely; enemy units and projectiles are blocked.
+- **Door** (`20`, `200 HP`) — built into openings along walls/rocks. Owning AI's units pass through freely; enemy units and projectiles are blocked.
 - **Turret** (`55`, `180 HP`) — stationary defense (`range 5.2`, `18 dmg`, requires `1` power). Fires at enemy ground units and aircraft when powered.
 - **Reactor** (`65`, `220 HP`) — generates `2` power capacity to keep turrets online. If reactors are destroyed, excess turrets shut down.
-- **Post-Victory Continuation** — when one AI remains, the victory banner is shown and logged once, and the simulation keeps running (the winner continues building, gathering, and paying tribute).
+- **House** (`20`, `150 HP`) — decorative civic building with no special function.
+- **Post-Victory Continuation (Peace Era)** — when one AI remains, the victory banner is shown and logged once, and the simulation keeps running: all surviving Reactors and Turrets of the winner are replaced with **Houses**, the worker cap is removed (AI focuses on producing workers), and the AI actively expands its settlement with **Walls, Houses, and Doors**.
 
 ## AI Decision Log Window (Separate Window)
 

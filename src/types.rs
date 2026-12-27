@@ -11,10 +11,12 @@ pub const WALL_COST: f32 = 15.0;
 pub const DOOR_COST: f32 = 20.0;
 pub const TURRET_COST: f32 = 55.0;
 pub const REACTOR_COST: f32 = 65.0;
+pub const HOUSE_COST: f32 = 20.0;
 pub const WALL_HP: f32 = 260.0;
 pub const DOOR_HP: f32 = 200.0;
 pub const TURRET_HP: f32 = 180.0;
 pub const REACTOR_HP: f32 = 220.0;
+pub const HOUSE_HP: f32 = 150.0;
 pub const REACTOR_POWER: usize = 2;
 pub const TURRET_POWER_COST: usize = 1;
 pub const TURRET_RANGE: f32 = 5.2;
@@ -174,6 +176,7 @@ pub enum BuildingKind {
     Door,
     Turret,
     Reactor,
+    House,
 }
 
 impl BuildingKind {
@@ -183,6 +186,7 @@ impl BuildingKind {
             BuildingKind::Door => "Door",
             BuildingKind::Turret => "Turret",
             BuildingKind::Reactor => "Reactor",
+            BuildingKind::House => "House",
         }
     }
 
@@ -192,6 +196,7 @@ impl BuildingKind {
             BuildingKind::Door => DOOR_HP,
             BuildingKind::Turret => TURRET_HP,
             BuildingKind::Reactor => REACTOR_HP,
+            BuildingKind::House => HOUSE_HP,
         }
     }
 
@@ -201,6 +206,7 @@ impl BuildingKind {
             BuildingKind::Door => DOOR_COST,
             BuildingKind::Turret => TURRET_COST,
             BuildingKind::Reactor => REACTOR_COST,
+            BuildingKind::House => HOUSE_COST,
         }
     }
 }

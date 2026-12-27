@@ -1026,35 +1026,48 @@ impl GameState {
             let spendable = res - reserve;
 
             let post_victory = self.winner_announced;
-            let soldier_cap = if post_victory { 36 } else { 18 };
+            let soldier_cap = 18usize;
             let target_workers = match pers {
                 AiPersonality::Economic => 7,
                 AiPersonality::TributeHunter => 6,
                 AiPersonality::Balanced => 5,
                 AiPersonality::Aggressive => 4,
             };
-            let extra_worker_cap = if post_victory {
-                target_workers + 6
-            } else {
-                target_workers + 2
-            };
+            let extra_worker_cap = target_workers + 2;
 
-            let base_target_planes = match pers {
+            let target_planes = match pers {
                 AiPersonality::Aggressive => 2,
                 AiPersonality::Balanced => 2,
                 AiPersonality::Economic => 1,
                 AiPersonality::TributeHunter => 1,
             };
-            let target_planes = if post_victory {
-                base_target_planes + 2
-            } else {
-                base_target_planes
-            };
 
             let mut spawn_choice: Option<(UnitKind, f32, String)> = None;
 
             if can_spawn_unit {
-                if can_build_soldiers
+                if post_victory {
+                    if workers == 0
+                        && res >= WORKER_COST
+                        && self.players[p_idx].emergency_worker_cooldown <= 0.0
+                    {
+                        self.players[p_idx].emergency_worker_cooldown = 5.0;
+                        spawn_choice = Some((
+                            UnitKind::Worker,
+                            WORKER_COST,
+                            format!("Emergency Worker (0 workers, res={:.0})", res),
+                        ));
+                    } else if spendable >= WORKER_COST {
+                        spawn_choice = Some((
+                            UnitKind::Worker,
+                            WORKER_COST,
+                            format!(
+                                "Post-victory Worker (w={}, no cap, spend={:.0})",
+                                workers + 1,
+                                spendable
+                            ),
+                        ));
+                    }
+                } else if can_build_soldiers
                     && critical_threat
                     && res >= SOLDIER_COST
                     && (soldiers == 0 || (spendable < SOLDIER_COST && soldiers < soldier_cap))
@@ -1197,12 +1210,16 @@ impl GameState {
             }
 
             // Build fortifications on their own cooldown so AIs actively fortify
-            // during the match instead of waiting until soldiers hit the cap.
-            if can_build_fort
-                && can_build_soldiers
-                && workers >= min_econ_workers
-                && (soldiers >= 2 || enemy_near_base)
-            {
+            // during the match and expand organically with houses/walls/doors after victory.
+            let fort_ready = if post_victory {
+                can_build_fort && workers >= 1
+            } else {
+                can_build_fort
+                    && can_build_soldiers
+                    && workers >= min_econ_workers
+                    && (soldiers >= 2 || enemy_near_base)
+            };
+            if fort_ready {
                 let fort_spendable = self.players[p_idx].resources - reserve;
                 if fort_spendable > 0.0 {
                     self.try_build_fortification(
@@ -1240,6 +1257,225 @@ impl GameState {
         })
     }
 
+    fn neighbor_stats(&self, tile: (usize, usize), owner: usize) -> (usize, usize, usize, usize) {
+        let (tx, ty) = tile;
+        let mut adj_walls_rocks = 0usize;
+        let mut adj_houses = 0usize;
+        let mut adj_doors = 0usize;
+        let mut open_cardinal = 0usize;
+
+        for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let nx = tx as i32 + dx;
+            let ny = ty as i32 + dy;
+            if nx < 0 || ny < 0 || nx >= self.grid.width as i32 || ny >= self.grid.height as i32 {
+                adj_walls_rocks += 1;
+                continue;
+            }
+            let ux = nx as usize;
+            let uy = ny as usize;
+            let idx = self.grid.idx(ux, uy);
+            if self.grid.rocks[idx] {
+                adj_walls_rocks += 1;
+            } else {
+                match self.grid.occupants[idx] {
+                    TileOccupant::Empty => open_cardinal += 1,
+                    TileOccupant::Building {
+                        owner: bo,
+                        kind: BuildingKind::Wall,
+                    } if bo == owner => adj_walls_rocks += 1,
+                    TileOccupant::Building {
+                        owner: bo,
+                        kind: BuildingKind::Door,
+                    } if bo == owner => adj_doors += 1,
+                    TileOccupant::Building {
+                        owner: bo,
+                        kind: BuildingKind::House,
+                    } if bo == owner => adj_houses += 1,
+                    TileOccupant::Building { .. } => {}
+                }
+            }
+        }
+        (adj_walls_rocks, adj_houses, adj_doors, open_cardinal)
+    }
+
+    fn nearest_enemy_dir(&self, p_idx: usize) -> (f32, f32) {
+        let (bx, by) = self.players[p_idx].base_tile;
+        let mut best: Option<(f32, f32, f32)> = None;
+        for p in &self.players {
+            if !p.alive || p.id == p_idx {
+                continue;
+            }
+            let dx = p.base_tile.0 as f32 - bx as f32;
+            let dy = p.base_tile.1 as f32 - by as f32;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d > 0.1 && best.map_or(true, |(_, _, bd)| d < bd) {
+                best = Some((dx / d, dy / d, d));
+            }
+        }
+        best.map(|(x, y, _)| (x, y)).unwrap_or((1.0, 0.0))
+    }
+
+    fn pick_organic_tile(
+        &mut self,
+        p_idx: usize,
+        kind: BuildingKind,
+        min_r: i32,
+        max_r: i32,
+        enemy_dir: (f32, f32),
+        post_victory: bool,
+    ) -> Option<(usize, usize)> {
+        let (bx, by) = self.players[p_idx].base_tile;
+        let ibx = bx as i32;
+        let iby = by as i32;
+        let w = self.grid.width as i32;
+        let h = self.grid.height as i32;
+        let phase = (self.seed as f32 * 0.013 + p_idx as f32 * 1.97).sin() * std::f32::consts::PI;
+
+        let mut scored: Vec<((usize, usize), f32)> = Vec::new();
+        for dy in -max_r..=max_r {
+            for dx in -max_r..=max_r {
+                let cheb = dx.abs().max(dy.abs());
+                if cheb < min_r || cheb > max_r {
+                    continue;
+                }
+                let nx = ibx + dx;
+                let ny = iby + dy;
+                if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                    continue;
+                }
+                let tile = (nx as usize, ny as usize);
+                if !self.is_tile_clear_for_building(tile) {
+                    continue;
+                }
+
+                let fdx = dx as f32;
+                let fdy = dy as f32;
+                let dist = (fdx * fdx + fdy * fdy).sqrt();
+                let dir_x = fdx / dist;
+                let dir_y = fdy / dist;
+                let enemy_align = dir_x * enemy_dir.0 + dir_y * enemy_dir.1;
+                let angle = fdy.atan2(fdx);
+                // Organic angular wave unique per faction and seed (avoids rigid squares)
+                let wave = (angle * 3.0 + phase).sin() * 0.7 + (angle * 5.0 - phase * 0.5).cos() * 0.4;
+
+                let (adj_wr, adj_house, adj_door, open_card) = self.neighbor_stats(tile, p_idx);
+
+                let jitter = (self.rng.next_f32() - 0.5) * 1.4;
+                let mut score = jitter;
+
+                match kind {
+                    BuildingKind::Reactor => {
+                        if dist > 4.6 || open_card < 2 {
+                            continue;
+                        }
+                        // Sheltered behind base, away from enemies
+                        score += -enemy_align * 3.5 + (3.2 - dist).abs() * -1.2 + open_card as f32 * 0.8;
+                    }
+                    BuildingKind::Turret => {
+                        if dist > 5.5 || open_card < 1 {
+                            continue;
+                        }
+                        let mut too_close = false;
+                        let mut near_turret_bonus = 0.0f32;
+                        for b in &self.buildings {
+                            if b.alive && b.owner == p_idx && b.kind == BuildingKind::Turret {
+                                let td = ((b.tile.0 as f32 - tile.0 as f32).powi(2)
+                                    + (b.tile.1 as f32 - tile.1 as f32).powi(2))
+                                .sqrt();
+                                if td < 2.2 {
+                                    too_close = true;
+                                    break;
+                                }
+                                near_turret_bonus += (4.5 - (td - 3.5).abs()).max(0.0) * 0.3;
+                            }
+                        }
+                        if too_close {
+                            continue;
+                        }
+                        // Facing toward nearest enemy approach
+                        score += enemy_align * 3.8 + (dist - 3.0).abs() * -1.1 + near_turret_bonus;
+                    }
+                    BuildingKind::Door => {
+                        let mut near_door = false;
+                        for b in &self.buildings {
+                            if b.alive && b.owner == p_idx && b.kind == BuildingKind::Door {
+                                let dd = ((b.tile.0 as f32 - tile.0 as f32).powi(2)
+                                    + (b.tile.1 as f32 - tile.1 as f32).powi(2))
+                                .sqrt();
+                                if dd < 2.2 {
+                                    near_door = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if near_door || adj_door > 0 {
+                            continue;
+                        }
+                        let ideal_r = if post_victory { 3.5 + wave } else { 3.2 + wave * 0.6 };
+                        score += (dist - ideal_r).abs() * -1.3;
+                        // Prefer gates placed alongside walls/rocks like real openings
+                        if adj_wr >= 1 && adj_wr <= 3 {
+                            score += adj_wr as f32 * 2.4;
+                        } else if adj_wr == 0 {
+                            score -= 0.5;
+                        }
+                        score += open_card as f32 * 0.5;
+                        if !post_victory {
+                            score += enemy_align * 0.8;
+                        }
+                    }
+                    BuildingKind::Wall => {
+                        // Avoid turning the whole map into a solid slab
+                        if adj_wr >= 4 {
+                            continue;
+                        }
+                        if post_victory {
+                            // Expanding organic walls around the growing town
+                            let target_r = 3.6 + wave * 1.1;
+                            score += adj_wr as f32 * 2.2
+                                + adj_house as f32 * 0.9
+                                + (dist - target_r).abs() * -0.55
+                                - dist * 0.25;
+                            if open_card == 0 {
+                                score -= 3.0;
+                            }
+                        } else {
+                            // Curved bastion facing enemy + hugging natural rocks & existing walls
+                            let target_r = 3.2 + wave * 0.9;
+                            score += enemy_align * 2.4
+                                + adj_wr as f32 * 2.8
+                                + (dist - target_r).abs() * -1.4
+                                + if adj_door > 0 { 1.2 } else { 0.0 };
+                            if open_card < 1 {
+                                score -= 2.5;
+                            }
+                        }
+                    }
+                    BuildingKind::House => {
+                        if open_card < 1 || adj_house >= 3 {
+                            continue;
+                        }
+                        // Cozy clusters near the base & other houses with breathing room
+                        score += adj_house as f32 * 1.7
+                            + adj_door as f32 * 0.9
+                            + open_card as f32 * 0.7
+                            + wave * 0.6
+                            - dist * 0.55;
+                    }
+                }
+
+                scored.push((tile, score));
+            }
+        }
+
+        if scored.is_empty() {
+            return None;
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let top_k = scored.len().min(3);
+        Some(scored[self.rng.range_usize(0, top_k)].0)
+    }
+
     fn try_build_fortification(
         &mut self,
         p_idx: usize,
@@ -1249,93 +1485,11 @@ impl GameState {
         enemy_near_base: bool,
         post_victory: bool,
     ) {
-        let (bx, by) = self.players[p_idx].base_tile;
-        let ibx = bx as i32;
-        let iby = by as i32;
-        let w = self.grid.width as i32;
-        let h = self.grid.height as i32;
-
-        let mut reactor_slots = Vec::new();
-        for (dx, dy) in [(-2, -1), (2, 1), (-1, 2), (1, -2)] {
-            let nx = ibx + dx;
-            let ny = iby + dy;
-            if nx >= 1 && ny >= 1 && nx < w - 1 && ny < h - 1 {
-                reactor_slots.push((nx as usize, ny as usize));
-            }
-        }
-        if post_victory {
-            for (dx, dy) in [(-4, -1), (4, 1), (-1, 4), (1, -4), (-4, 1), (4, -1)] {
-                let nx = ibx + dx;
-                let ny = iby + dy;
-                if nx >= 1 && ny >= 1 && nx < w - 1 && ny < h - 1 {
-                    reactor_slots.push((nx as usize, ny as usize));
-                }
-            }
-        }
-
-        let mut turret_slots = Vec::new();
-        for (dx, dy) in [(-2, -2), (2, -2), (-2, 2), (2, 2)] {
-            let nx = ibx + dx;
-            let ny = iby + dy;
-            if nx >= 1 && ny >= 1 && nx < w - 1 && ny < h - 1 {
-                turret_slots.push((nx as usize, ny as usize));
-            }
-        }
-        if post_victory {
-            for (dx, dy) in [(-4, -4), (4, -4), (-4, 4), (4, 4), (-4, -2), (4, 2), (-2, 4), (2, -4)]
-            {
-                let nx = ibx + dx;
-                let ny = iby + dy;
-                if nx >= 1 && ny >= 1 && nx < w - 1 && ny < h - 1 {
-                    turret_slots.push((nx as usize, ny as usize));
-                }
-            }
-        }
-
-        let mut door_slots = Vec::new();
-        for (dx, dy) in [(0, -3), (0, 3), (-3, 0), (3, 0)] {
-            let nx = ibx + dx;
-            let ny = iby + dy;
-            if nx >= 0 && ny >= 0 && nx < w && ny < h {
-                door_slots.push((nx as usize, ny as usize));
-            }
-        }
-        if post_victory {
-            for (dx, dy) in [(0, -5), (0, 5), (-5, 0), (5, 0)] {
-                let nx = ibx + dx;
-                let ny = iby + dy;
-                if nx >= 0 && ny >= 0 && nx < w && ny < h {
-                    door_slots.push((nx as usize, ny as usize));
-                }
-            }
-        }
-
-        let mut wall_slots = Vec::new();
-        let max_ring = if post_victory { 5 } else { 3 };
-        for ring in [3i32, 5i32] {
-            if ring > max_ring {
-                break;
-            }
-            for dy in -ring..=ring {
-                for dx in -ring..=ring {
-                    if dx.abs().max(dy.abs()) != ring {
-                        continue;
-                    }
-                    if dx == 0 || dy == 0 {
-                        continue;
-                    }
-                    let nx = ibx + dx;
-                    let ny = iby + dy;
-                    if nx >= 0 && ny >= 0 && nx < w && ny < h {
-                        wall_slots.push((nx as usize, ny as usize));
-                    }
-                }
-            }
-        }
-
         let mut turrets = 0usize;
         let mut reactors = 0usize;
         let mut doors = 0usize;
+        let mut walls = 0usize;
+        let mut houses = 0usize;
         for b in &self.buildings {
             if !b.alive || b.owner != p_idx {
                 continue;
@@ -1344,102 +1498,124 @@ impl GameState {
                 BuildingKind::Turret => turrets += 1,
                 BuildingKind::Reactor => reactors += 1,
                 BuildingKind::Door => doors += 1,
-                BuildingKind::Wall => {}
+                BuildingKind::Wall => walls += 1,
+                BuildingKind::House => houses += 1,
             }
         }
-        let power_cap = reactors * REACTOR_POWER;
-        let power_used = turrets * TURRET_POWER_COST;
-
-        let target_turrets = if post_victory {
-            8
-        } else {
-            match pers {
-                AiPersonality::Balanced => 3,
-                _ => 2,
-            }
-        };
-        let target_reactors = ((target_turrets + REACTOR_POWER - 1) / REACTOR_POWER).max(1);
+        let total_buildings = turrets + reactors + doors + walls + houses;
+        let enemy_dir = self.nearest_enemy_dir(p_idx);
 
         let mut choice: Option<(BuildingKind, (usize, usize), String)> = None;
 
-        if (power_used >= power_cap && (turrets < target_turrets || power_used > power_cap))
-            && reactors < target_reactors
-            && spendable >= REACTOR_COST
-        {
-            if let Some(&tile) = reactor_slots
-                .iter()
-                .find(|&&t| self.is_tile_clear_for_building(t))
-            {
-                choice = Some((
-                    BuildingKind::Reactor,
-                    tile,
-                    format!(
-                        "Built Reactor at ({},{}) [power {}->{}]",
-                        tile.0,
-                        tile.1,
-                        power_cap,
-                        power_cap + REACTOR_POWER
-                    ),
-                ));
-            }
-        }
+        if post_victory {
+            // Peaceful expansion era: NO Reactors or Turrets — actively build Houses, Walls, and Doors!
+            let max_r = (6 + (total_buildings / 10) as i32).min(14);
+            let want_door = doors == 0 || (walls + houses) >= doors * 4;
+            let want_house = houses <= walls;
 
-        if choice.is_none()
-            && turrets < target_turrets
-            && power_used + TURRET_POWER_COST <= power_cap
-            && spendable >= TURRET_COST
-        {
-            if let Some(&tile) = turret_slots
-                .iter()
-                .find(|&&t| self.is_tile_clear_for_building(t))
-            {
-                choice = Some((
-                    BuildingKind::Turret,
-                    tile,
-                    format!(
-                        "Built Turret at ({},{}) [pwr {}/{}]",
-                        tile.0,
-                        tile.1,
-                        power_used + TURRET_POWER_COST,
-                        power_cap
-                    ),
-                ));
-            }
-        }
+            let order: [BuildingKind; 3] = if want_door {
+                [BuildingKind::Door, BuildingKind::House, BuildingKind::Wall]
+            } else if want_house {
+                [BuildingKind::House, BuildingKind::Wall, BuildingKind::Door]
+            } else {
+                [BuildingKind::Wall, BuildingKind::House, BuildingKind::Door]
+            };
 
-        if choice.is_none()
-            && (turrets >= 1 || soldiers >= 2 || enemy_near_base)
-            && spendable >= DOOR_COST
-        {
-            if let Some(&tile) = door_slots
-                .iter()
-                .find(|&&t| self.is_tile_clear_for_building(t))
-            {
-                choice = Some((
-                    BuildingKind::Door,
-                    tile,
-                    format!("Built Door at ({},{})", tile.0, tile.1),
-                ));
+            for kind in order {
+                if spendable < kind.cost() {
+                    continue;
+                }
+                if let Some(tile) =
+                    self.pick_organic_tile(p_idx, kind, 2, max_r, enemy_dir, true)
+                {
+                    let msg = format!("Built {} at ({},{}) [expansion]", kind.name(), tile.0, tile.1);
+                    choice = Some((kind, tile, msg));
+                    break;
+                }
             }
-        }
+        } else {
+            let power_cap = reactors * REACTOR_POWER;
+            let power_used = turrets * TURRET_POWER_COST;
+            let target_turrets = match pers {
+                AiPersonality::Balanced => 3,
+                _ => 2,
+            };
+            let target_reactors = ((target_turrets + REACTOR_POWER - 1) / REACTOR_POWER).max(1);
+            let max_r = 5;
 
-        let open_doors = door_slots
-            .iter()
-            .any(|&t| self.grid.is_passable(t.0, t.1) && !self.grid.is_occupied(t.0, t.1));
-        if choice.is_none()
-            && (doors >= 1 || !open_doors)
-            && (soldiers >= 2 || turrets >= 1)
-            && spendable >= WALL_COST
-        {
-            if let Some(&tile) = wall_slots
-                .iter()
-                .find(|&&t| self.is_tile_clear_for_building(t))
+            if (power_used >= power_cap && (turrets < target_turrets || power_used > power_cap))
+                && reactors < target_reactors
+                && spendable >= REACTOR_COST
             {
-                choice = Some((
-                    BuildingKind::Wall,
-                    tile,
-                    format!("Built Wall at ({},{})", tile.0, tile.1),
-                ));
+                if let Some(tile) =
+                    self.pick_organic_tile(p_idx, BuildingKind::Reactor, 2, 4, enemy_dir, false)
+                {
+                    choice = Some((
+                        BuildingKind::Reactor,
+                        tile,
+                        format!(
+                            "Built Reactor at ({},{}) [power {}->{}]",
+                            tile.0,
+                            tile.1,
+                            power_cap,
+                            power_cap + REACTOR_POWER
+                        ),
+                    ));
+                }
+            }
+
+            if choice.is_none()
+                && turrets < target_turrets
+                && power_used + TURRET_POWER_COST <= power_cap
+                && spendable >= TURRET_COST
+            {
+                if let Some(tile) =
+                    self.pick_organic_tile(p_idx, BuildingKind::Turret, 2, 5, enemy_dir, false)
+                {
+                    choice = Some((
+                        BuildingKind::Turret,
+                        tile,
+                        format!(
+                            "Built Turret at ({},{}) [pwr {}/{}]",
+                            tile.0,
+                            tile.1,
+                            power_used + TURRET_POWER_COST,
+                            power_cap
+                        ),
+                    ));
+                }
+            }
+
+            if choice.is_none()
+                && (doors == 0 || walls >= doors * 4)
+                && (turrets >= 1 || soldiers >= 2 || enemy_near_base)
+                && spendable >= DOOR_COST
+            {
+                if let Some(tile) =
+                    self.pick_organic_tile(p_idx, BuildingKind::Door, 2, max_r, enemy_dir, false)
+                {
+                    choice = Some((
+                        BuildingKind::Door,
+                        tile,
+                        format!("Built Door at ({},{})", tile.0, tile.1),
+                    ));
+                }
+            }
+
+            if choice.is_none()
+                && (doors >= 1 || turrets >= 1 || soldiers >= 2)
+                && walls < 18
+                && spendable >= WALL_COST
+            {
+                if let Some(tile) =
+                    self.pick_organic_tile(p_idx, BuildingKind::Wall, 2, max_r, enemy_dir, false)
+                {
+                    choice = Some((
+                        BuildingKind::Wall,
+                        tile,
+                        format!("Built Wall at ({},{})", tile.0, tile.1),
+                    ));
+                }
             }
         }
 
@@ -1447,10 +1623,20 @@ impl GameState {
             let cost = kind.cost();
             if self.place_building(p_idx, kind, tile) {
                 self.players[p_idx].resources -= cost;
-                self.players[p_idx].fort_cooldown = match kind {
-                    BuildingKind::Wall => 1.2,
-                    BuildingKind::Door => 1.6,
-                    BuildingKind::Turret | BuildingKind::Reactor => 2.5,
+                self.players[p_idx].fort_cooldown = if post_victory {
+                    match kind {
+                        BuildingKind::Wall => 0.85,
+                        BuildingKind::House => 1.0,
+                        BuildingKind::Door => 1.15,
+                        _ => 1.5,
+                    }
+                } else {
+                    match kind {
+                        BuildingKind::Wall => 1.2,
+                        BuildingKind::Door => 1.6,
+                        BuildingKind::Turret | BuildingKind::Reactor => 2.5,
+                        BuildingKind::House => 1.2,
+                    }
                 };
                 self.push_decision(p_idx, DecisionCategory::Build, msg);
             }
@@ -2694,9 +2880,36 @@ impl GameState {
             .map(|p| p.id)
             .collect();
         if alive.len() == 1 && !self.winner_announced {
-            let winner_name = self.players[alive[0]].name.clone();
+            let winner_id = alive[0];
+            let winner_name = self.players[winner_id].name.clone();
             self.winner_announced = true;
             self.winner = Some(format!("{} WINS THE ARENA!", winner_name));
+
+            let mut converted = 0usize;
+            for b in &mut self.buildings {
+                if b.alive
+                    && b.owner == winner_id
+                    && matches!(b.kind, BuildingKind::Reactor | BuildingKind::Turret)
+                {
+                    b.kind = BuildingKind::House;
+                    b.max_hp = HOUSE_HP;
+                    b.hp = HOUSE_HP;
+                    b.powered = false;
+                    b.attack_cooldown = 0.0;
+                    self.grid.set_occupant(
+                        b.tile.0,
+                        b.tile.1,
+                        TileOccupant::Building {
+                            owner: winner_id,
+                            kind: BuildingKind::House,
+                        },
+                    );
+                    converted += 1;
+                }
+            }
+            self.players[winner_id].power_produced = 0;
+            self.players[winner_id].power_used = 0;
+
             self.push_log(
                 format!(
                     "VICTORY: {} is the last AI standing! (continues)",
@@ -2704,6 +2917,16 @@ impl GameState {
                 ),
                 Color::from_rgba(120, 255, 140, 255),
             );
+            if converted > 0 {
+                self.push_decision(
+                    winner_id,
+                    DecisionCategory::Build,
+                    format!(
+                        "Peace era: converted {} Reactor(s)/Turret(s) into Houses",
+                        converted
+                    ),
+                );
+            }
         } else if alive.is_empty() && !self.winner_announced {
             self.winner_announced = true;
             self.winner = Some("MUTUAL ANNIHILATION (DRAW)".to_string());
@@ -3004,44 +3227,76 @@ mod tests {
     }
 
     #[test]
-    fn post_victory_ai_keeps_building_units_and_outer_fortifications() {
+    fn post_victory_converts_turrets_reactors_and_builds_workers_and_houses() {
         let mut st = test_state(38, 2);
         st.players[1].alive = false;
         st.players[0].base_tile = (18, 18);
+        assert!(st.place_building(0, BuildingKind::Reactor, (16, 17)));
+        assert!(st.place_building(0, BuildingKind::Turret, (16, 16)));
+        assert!(st.place_building(0, BuildingKind::Wall, (15, 16)));
+
         st.check_winner();
         assert!(st.winner_announced);
-        st.cycle_timer = 30.0;
-        st.players[0].resources = 600.0;
-        st.players[0].build_cooldown = 0.0;
-        st.players[0].fort_cooldown = 0.0;
+        assert_eq!(st.players[0].power_produced, 0);
+        assert_eq!(st.players[0].power_used, 0);
 
-        for _ in 0..5 {
-            st.units.push(GameState::make_unit(0, UnitKind::Worker, 18.5, 18.5, 1.0));
-        }
-        for _ in 0..18 {
-            st.units.push(GameState::make_unit(0, UnitKind::Soldier, 18.5, 18.5, 1.0));
-        }
-        for _ in 0..2 {
-            st.units.push(GameState::make_unit(0, UnitKind::Plane, 18.5, 18.5, 1.0));
-        }
-        // Fill inner reactor and turret slots
-        for t in [(16, 17), (20, 19)] {
-            assert!(st.place_building(0, BuildingKind::Reactor, t));
-        }
-        for t in [(16, 16), (20, 16), (16, 20), (20, 20)] {
-            assert!(st.place_building(0, BuildingKind::Turret, t));
-        }
-
-        st.update_ai_production(0.05);
-        assert!(
-            st.count_units().1[0] > 18 || st.count_units().2[0] > 2,
-            "winner should keep building units past match cap"
-        );
-        let reactors = st
+        let reactors_after = st
             .buildings
             .iter()
             .filter(|b| b.alive && b.owner == 0 && b.kind == BuildingKind::Reactor)
             .count();
-        assert!(reactors >= 3, "winner should expand outer reactors after victory");
+        let turrets_after = st
+            .buildings
+            .iter()
+            .filter(|b| b.alive && b.owner == 0 && b.kind == BuildingKind::Turret)
+            .count();
+        let houses_after = st
+            .buildings
+            .iter()
+            .filter(|b| b.alive && b.owner == 0 && b.kind == BuildingKind::House)
+            .count();
+        assert_eq!(reactors_after, 0);
+        assert_eq!(turrets_after, 0);
+        assert_eq!(houses_after, 2);
+
+        // Even with 20 workers already, post-victory AI has NO worker cap and focuses on workers.
+        st.cycle_timer = 30.0;
+        st.players[0].resources = 500.0;
+        st.players[0].build_cooldown = 0.0;
+        st.players[0].fort_cooldown = 0.0;
+        for _ in 0..20 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, 18.5, 18.5, 1.0));
+        }
+
+        st.update_ai_production(0.05);
+        assert_eq!(st.count_units().0[0], 21, "post-victory worker cap must be removed");
+        assert_eq!(st.count_units().1[0], 0, "post-victory AI should focus on workers, not soldiers");
+
+        // Must only build Houses, Walls, or Doors — never Reactors or Turrets.
+        let new_r = st
+            .buildings
+            .iter()
+            .filter(|b| b.alive && b.owner == 0 && b.kind == BuildingKind::Reactor)
+            .count();
+        let new_t = st
+            .buildings
+            .iter()
+            .filter(|b| b.alive && b.owner == 0 && b.kind == BuildingKind::Turret)
+            .count();
+        let total_peace = st
+            .buildings
+            .iter()
+            .filter(|b| {
+                b.alive
+                    && b.owner == 0
+                    && matches!(
+                        b.kind,
+                        BuildingKind::House | BuildingKind::Wall | BuildingKind::Door
+                    )
+            })
+            .count();
+        assert_eq!(new_r, 0);
+        assert_eq!(new_t, 0);
+        assert!(total_peace >= 4, "winner should actively build houses/walls/doors");
     }
 }
