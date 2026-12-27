@@ -36,7 +36,7 @@ async fn run_game() {
     let mut cfg = GameConfig {
         seed_input: "202607".to_string(),
         map_size: 48,
-        num_players: 4,
+        selected_factions: vec![0, 1, 2, 3],
     };
     let mut game: Option<GameState> = None;
 

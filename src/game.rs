@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 pub struct GameState {
     pub seed: u64,
+    pub selected_factions: Vec<usize>,
     pub rng: SeededRng,
     pub grid: Grid,
     pub players: Vec<Player>,
@@ -36,16 +37,28 @@ pub struct GameState {
 }
 
 impl GameState {
+    #[allow(dead_code)]
     pub fn new(seed: u64, map_size: usize, num_players: usize) -> Self {
-        Self::new_with_log_window(seed, map_size, num_players, LogWindowHandle::new())
+        let factions: Vec<usize> = (0..num_players.min(8)).collect();
+        Self::new_with_factions(seed, map_size, &factions)
+    }
+
+    pub fn new_with_factions(seed: u64, map_size: usize, selected_factions: &[usize]) -> Self {
+        let roster: Vec<usize> = if selected_factions.is_empty() {
+            vec![0, 1]
+        } else {
+            selected_factions.iter().copied().take(8).collect()
+        };
+        Self::new_with_log_window(seed, map_size, &roster, LogWindowHandle::new())
     }
 
     fn new_with_log_window(
         seed: u64,
         map_size: usize,
-        num_players: usize,
+        selected_factions: &[usize],
         mut log_window: LogWindowHandle,
     ) -> Self {
+        let num_players = selected_factions.len();
         let mut rng = SeededRng::new(seed);
         let mut grid = Grid::new(map_size, map_size, seed);
 
@@ -109,24 +122,20 @@ impl GameState {
 
         grid.ensure_connectivity(&base_positions);
 
-        let personalities = [
-            AiPersonality::Balanced,
-            AiPersonality::Aggressive,
-            AiPersonality::Economic,
-            AiPersonality::TributeHunter,
-        ];
-
         let mut players = Vec::with_capacity(num_players);
         let mut units = Vec::new();
 
         for i in 0..num_players {
-            let p_idx = rng.range_usize(0, personalities.len());
+            let faction_id = selected_factions[i];
+            let profile = faction_profile(faction_id);
             let base_tile = base_positions[i];
             let p = Player {
                 id: i,
-                name: faction_name(i).to_string(),
-                color: player_palette(i),
-                personality: personalities[p_idx],
+                faction_id,
+                profile,
+                name: profile.name.to_string(),
+                color: profile.color,
+                personality: profile.personality,
                 alive: true,
                 eliminated_reason: String::new(),
                 base_tile,
@@ -150,6 +159,7 @@ impl GameState {
                 speed_mult: 1.0,
                 power_produced: 0,
                 power_used: 0,
+                house_income_rate: 0.0,
             };
 
             units.push(Self::make_unit(
@@ -164,10 +174,11 @@ impl GameState {
         }
 
         let (initial_quota, quota_step) = quota_for_map(map_size);
-        log_window.reset(seed, map_size, num_players);
+        log_window.reset(seed, map_size, selected_factions);
 
         let mut state = Self {
             seed,
+            selected_factions: selected_factions.to_vec(),
             rng,
             grid,
             players,
@@ -203,11 +214,12 @@ impl GameState {
             Color::from_rgba(180, 220, 255, 255),
         );
         for i in 0..num_players {
-            let label = state.players[i].personality.label();
+            let arch = state.players[i].profile.archetype;
+            let pers = state.players[i].personality.label();
             state.push_decision(
                 i,
                 DecisionCategory::Production,
-                format!("Spawned with 1 Worker ({})", label),
+                format!("Spawned with 1 Worker ({} / {})", arch, pers),
             );
         }
         state
@@ -310,7 +322,7 @@ impl GameState {
             cycle: self.cycle_number,
             time_in_sim: self.sim_time,
             player_id: player_idx,
-            player_name: faction_short_name(player_idx).to_string(),
+            player_name: self.players[player_idx].short_name().to_string(),
             player_color: self.players[player_idx].color,
             category,
             message,
@@ -321,9 +333,9 @@ impl GameState {
     pub fn restart(&mut self) {
         let seed = self.seed;
         let map_size = self.grid.width;
-        let num_players = self.players.len();
+        let roster = self.selected_factions.clone();
         let log_window = std::mem::replace(&mut self.log_window, LogWindowHandle::detached());
-        *self = Self::new_with_log_window(seed, map_size, num_players, log_window);
+        *self = Self::new_with_log_window(seed, map_size, &roster, log_window);
     }
 
     pub fn update(&mut self, real_dt: f32) {
@@ -576,7 +588,7 @@ impl GameState {
                                     b_kind.name(),
                                     tx,
                                     ty,
-                                    faction_short_name(attacker_idx)
+                                    self.players[attacker_idx].short_name()
                                 ),
                             );
                         }
@@ -596,7 +608,7 @@ impl GameState {
                         let hp = self.players[player_idx].base_hp;
                         let max_hp = self.players[player_idx].base_max_hp;
                         let pct = ((hp / max_hp) * 100.0).ceil() as u8;
-                        let attacker_name = faction_short_name(attacker_idx);
+                        let attacker_name = self.players[attacker_idx].short_name();
 
                         if hp <= 0.0 {
                             self.push_decision(
@@ -609,7 +621,7 @@ impl GameState {
                                 DecisionCategory::Combat,
                                 format!(
                                     "Destroyed {} base!",
-                                    faction_short_name(player_idx)
+                                    self.players[player_idx].short_name()
                                 ),
                             );
                             let reason = format!("Base Destroyed by {}", attacker_name);
@@ -679,6 +691,10 @@ impl GameState {
                                     mission: PlaneMission::Mining,
                                     ..
                                 } => "Mining",
+                                PlaneState::Loading {
+                                    mission: PlaneMission::Pickup,
+                                    ..
+                                } => "Pickup",
                                 _ => "Transit",
                             };
                             self.push_decision(
@@ -751,6 +767,7 @@ impl GameState {
                         let mission_label = match mission {
                             PlaneMission::Assault => "Assault drop",
                             PlaneMission::Mining => "Mining drop",
+                            PlaneMission::Pickup => "Return shuttle drop",
                         };
                         if dropped_w + dropped_s > 0 {
                             self.effects.push(VisualEffect::Ring {
@@ -835,6 +852,7 @@ impl GameState {
         let n = self.players.len();
         let mut power_caps = vec![0usize; n];
         let mut power_used = vec![0usize; n];
+        let mut house_counts = vec![0usize; n];
 
         for b in &self.buildings {
             if !b.alive || !self.players[b.owner].alive {
@@ -843,13 +861,25 @@ impl GameState {
             match b.kind {
                 BuildingKind::Reactor => power_caps[b.owner] += REACTOR_POWER,
                 BuildingKind::Turret => power_used[b.owner] += TURRET_POWER_COST,
+                BuildingKind::House => house_counts[b.owner] += 1,
                 _ => {}
             }
         }
 
         for p_idx in 0..n {
-            self.players[p_idx].power_produced = power_caps[p_idx];
-            self.players[p_idx].power_used = power_used[p_idx];
+            if self.players[p_idx].alive {
+                let rate = house_counts[p_idx] as f32 * HOUSE_INCOME_PER_SEC;
+                self.players[p_idx].power_produced = power_caps[p_idx];
+                self.players[p_idx].power_used = power_used[p_idx];
+                self.players[p_idx].house_income_rate = rate;
+                if rate > 0.0 {
+                    self.players[p_idx].resources += rate * dt;
+                }
+            } else {
+                self.players[p_idx].power_produced = 0;
+                self.players[p_idx].power_used = 0;
+                self.players[p_idx].house_income_rate = 0.0;
+            }
         }
 
         let mut remaining_power = power_caps;
@@ -1026,21 +1056,11 @@ impl GameState {
             let spendable = res - reserve;
 
             let post_victory = self.winner_announced;
+            let profile = self.players[p_idx].profile;
             let soldier_cap = 18usize;
-            let target_workers = match pers {
-                AiPersonality::Economic => 7,
-                AiPersonality::TributeHunter => 6,
-                AiPersonality::Balanced => 5,
-                AiPersonality::Aggressive => 4,
-            };
+            let target_workers = profile.target_workers;
             let extra_worker_cap = target_workers + 2;
-
-            let target_planes = match pers {
-                AiPersonality::Aggressive => 2,
-                AiPersonality::Balanced => 2,
-                AiPersonality::Economic => 1,
-                AiPersonality::TributeHunter => 1,
-            };
+            let target_planes = profile.target_planes;
 
             let mut spawn_choice: Option<(UnitKind, f32, String)> = None;
 
@@ -1055,6 +1075,19 @@ impl GameState {
                             UnitKind::Worker,
                             WORKER_COST,
                             format!("Emergency Worker (0 workers, res={:.0})", res),
+                        ));
+                    } else if spendable >= PLANE_COST
+                        && self.players[p_idx].plane_rebuild_cooldown <= 0.0
+                        && (planes == 0 || workers >= planes * 3 + 2)
+                    {
+                        spawn_choice = Some((
+                            UnitKind::Plane,
+                            PLANE_COST,
+                            format!(
+                                "Post-victory Plane (p={}, no cap, spend={:.0})",
+                                planes + 1,
+                                spendable
+                            ),
                         ));
                     } else if spendable >= WORKER_COST {
                         spawn_choice = Some((
@@ -1217,7 +1250,7 @@ impl GameState {
                 can_build_fort
                     && can_build_soldiers
                     && workers >= min_econ_workers
-                    && (soldiers >= 2 || enemy_near_base)
+                    && (soldiers >= profile.fort_early_soldiers || enemy_near_base)
             };
             if fort_ready {
                 let fort_spendable = self.players[p_idx].resources - reserve;
@@ -1251,10 +1284,90 @@ impl GameState {
         let cx = x as f32 + 0.5;
         let cy = y as f32 + 0.5;
         !self.units.iter().any(|u| {
-            u.alive
-                && u.kind != UnitKind::Plane
-                && (u.x - cx).powi(2) + (u.y - cy).powi(2) < 0.30
+            if !u.alive {
+                return false;
+            }
+            if u.kind == UnitKind::Worker && u.worker_state == WorkerState::Mining(x, y) {
+                return true;
+            }
+            u.kind != UnitKind::Plane && (u.x - cx).powi(2) + (u.y - cy).powi(2) < 0.30
         })
+    }
+
+    fn is_solid_blocker(&self, x: i32, y: i32, _owner: usize) -> bool {
+        if x < 0 || y < 0 || x >= self.grid.width as i32 || y >= self.grid.height as i32 {
+            return true;
+        }
+        let ux = x as usize;
+        let uy = y as usize;
+        let idx = self.grid.idx(ux, uy);
+        if self.grid.rocks[idx] {
+            return true;
+        }
+        match self.grid.occupants[idx] {
+            TileOccupant::Empty => false,
+            TileOccupant::Building {
+                kind: BuildingKind::Door,
+                ..
+            } => false,
+            TileOccupant::Building { .. } => true,
+        }
+    }
+
+    fn is_empty_open(&self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= self.grid.width as i32 || y >= self.grid.height as i32 {
+            return false;
+        }
+        let ux = x as usize;
+        let uy = y as usize;
+        let idx = self.grid.idx(ux, uy);
+        !self.grid.rocks[idx] && self.grid.occupants[idx] == TileOccupant::Empty
+    }
+
+    /// A Door is only valid as a true pass-through gate between opposite open sides,
+    /// with solid walls/rocks on the perpendicular sides — never buried inside walls.
+    fn is_valid_door_tile(&self, tile: (usize, usize), owner: usize) -> bool {
+        let x = tile.0 as i32;
+        let y = tile.1 as i32;
+        let l_blk = self.is_solid_blocker(x - 1, y, owner);
+        let r_blk = self.is_solid_blocker(x + 1, y, owner);
+        let u_blk = self.is_solid_blocker(x, y - 1, owner);
+        let d_blk = self.is_solid_blocker(x, y + 1, owner);
+
+        let l_open = self.is_empty_open(x - 1, y);
+        let r_open = self.is_empty_open(x + 1, y);
+        let u_open = self.is_empty_open(x, y - 1);
+        let d_open = self.is_empty_open(x, y + 1);
+
+        let vert_gate = l_blk && r_blk && u_open && d_open;
+        let horiz_gate = u_blk && d_blk && l_open && r_open;
+        vert_gate || horiz_gate
+    }
+
+    /// Prevents sealing an existing own Door by building directly adjacent to it.
+    fn would_block_existing_door(&self, tile: (usize, usize), owner: usize) -> bool {
+        let tx = tile.0 as i32;
+        let ty = tile.1 as i32;
+        for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let nx = tx + dx;
+            let ny = ty + dy;
+            if nx < 0 || ny < 0 || nx >= self.grid.width as i32 || ny >= self.grid.height as i32 {
+                continue;
+            }
+            let ux = nx as usize;
+            let uy = ny as usize;
+            let idx = self.grid.idx(ux, uy);
+            if matches!(
+                self.grid.occupants[idx],
+                TileOccupant::Building {
+                    owner: bo,
+                    kind: BuildingKind::Door,
+                } if bo == owner
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     fn neighbor_stats(&self, tile: (usize, usize), owner: usize) -> (usize, usize, usize, usize) {
@@ -1329,7 +1442,9 @@ impl GameState {
         let iby = by as i32;
         let w = self.grid.width as i32;
         let h = self.grid.height as i32;
-        let phase = (self.seed as f32 * 0.013 + p_idx as f32 * 1.97).sin() * std::f32::consts::PI;
+        let profile = self.players[p_idx].profile;
+        let phase = (self.seed as f32 * 0.013 + self.players[p_idx].faction_id as f32 * 1.97).sin()
+            * std::f32::consts::PI;
 
         let mut scored: Vec<((usize, usize), f32)> = Vec::new();
         for dy in -max_r..=max_r {
@@ -1355,8 +1470,8 @@ impl GameState {
                 let dir_y = fdy / dist;
                 let enemy_align = dir_x * enemy_dir.0 + dir_y * enemy_dir.1;
                 let angle = fdy.atan2(fdx);
-                // Organic angular wave unique per faction and seed (avoids rigid squares)
-                let wave = (angle * 3.0 + phase).sin() * 0.7 + (angle * 5.0 - phase * 0.5).cos() * 0.4;
+                let wave = (angle * profile.wave_freq + phase).sin() * 0.7
+                    + (angle * (profile.wave_freq + 2.0) - phase * 0.5).cos() * 0.4;
 
                 let (adj_wr, adj_house, adj_door, open_card) = self.neighbor_stats(tile, p_idx);
 
@@ -1392,17 +1507,21 @@ impl GameState {
                         if too_close {
                             continue;
                         }
-                        // Facing toward nearest enemy approach
-                        score += enemy_align * 3.8 + (dist - 3.0).abs() * -1.1 + near_turret_bonus;
+                        score += enemy_align * 3.8
+                            + (dist - profile.turret_dist_target).abs() * -1.1
+                            + near_turret_bonus;
                     }
                     BuildingKind::Door => {
+                        if !self.is_valid_door_tile(tile, p_idx) {
+                            continue;
+                        }
                         let mut near_door = false;
                         for b in &self.buildings {
                             if b.alive && b.owner == p_idx && b.kind == BuildingKind::Door {
                                 let dd = ((b.tile.0 as f32 - tile.0 as f32).powi(2)
                                     + (b.tile.1 as f32 - tile.1 as f32).powi(2))
                                 .sqrt();
-                                if dd < 2.2 {
+                                if dd < 2.5 {
                                     near_door = true;
                                     break;
                                 }
@@ -1412,25 +1531,28 @@ impl GameState {
                             continue;
                         }
                         let ideal_r = if post_victory { 3.5 + wave } else { 3.2 + wave * 0.6 };
-                        score += (dist - ideal_r).abs() * -1.3;
-                        // Prefer gates placed alongside walls/rocks like real openings
-                        if adj_wr >= 1 && adj_wr <= 3 {
-                            score += adj_wr as f32 * 2.4;
-                        } else if adj_wr == 0 {
-                            score -= 0.5;
+                        score += (dist - ideal_r).abs() * -1.1 + 4.0;
+                        let tx_i = tile.0 as i32;
+                        let ty_i = tile.1 as i32;
+                        let u_open = self.is_empty_open(tx_i, ty_i - 1);
+                        let d_open = self.is_empty_open(tx_i, ty_i + 1);
+                        let radial_ok = if u_open && d_open {
+                            dy.abs() >= dx.abs()
+                        } else {
+                            dx.abs() >= dy.abs()
+                        };
+                        if radial_ok {
+                            score += 3.5;
                         }
-                        score += open_card as f32 * 0.5;
                         if !post_victory {
                             score += enemy_align * 0.8;
                         }
                     }
                     BuildingKind::Wall => {
-                        // Avoid turning the whole map into a solid slab
-                        if adj_wr >= 4 {
+                        if adj_wr >= 4 || self.would_block_existing_door(tile, p_idx) {
                             continue;
                         }
                         if post_victory {
-                            // Expanding organic walls around the growing town
                             let target_r = 3.6 + wave * 1.1;
                             score += adj_wr as f32 * 2.2
                                 + adj_house as f32 * 0.9
@@ -1440,9 +1562,8 @@ impl GameState {
                                 score -= 3.0;
                             }
                         } else {
-                            // Curved bastion facing enemy + hugging natural rocks & existing walls
                             let target_r = 3.2 + wave * 0.9;
-                            score += enemy_align * 2.4
+                            score += enemy_align * profile.wall_enemy_bias
                                 + adj_wr as f32 * 2.8
                                 + (dist - target_r).abs() * -1.4
                                 + if adj_door > 0 { 1.2 } else { 0.0 };
@@ -1452,16 +1573,21 @@ impl GameState {
                         }
                     }
                     BuildingKind::House => {
-                        if open_card < 1 || adj_house >= 3 {
+                        if open_card < 1
+                            || adj_house >= 3
+                            || self.would_block_existing_door(tile, p_idx)
+                        {
                             continue;
                         }
-                        // Cozy clusters near the base & other houses with breathing room
                         score += adj_house as f32 * 1.7
-                            + adj_door as f32 * 0.9
-                            + open_card as f32 * 0.7
+                            + open_card as f32 * 0.8
                             + wave * 0.6
                             - dist * 0.55;
                     }
+                }
+
+                if kind != BuildingKind::Door && self.would_block_existing_door(tile, p_idx) {
+                    continue;
                 }
 
                 scored.push((tile, score));
@@ -1472,8 +1598,29 @@ impl GameState {
             return None;
         }
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let top_k = scored.len().min(3);
-        Some(scored[self.rng.range_usize(0, top_k)].0)
+
+        if kind == BuildingKind::Door {
+            let top_k = scored.len().min(3);
+            return Some(scored[self.rng.range_usize(0, top_k)].0);
+        }
+
+        let exit_dist = (max_r + 2).min((self.grid.width as i32 / 2).max(4));
+        let mut valid = Vec::new();
+        for (tile, _) in scored.into_iter().take(12) {
+            if self
+                .grid
+                .base_has_open_exit(self.players[p_idx].base_tile, p_idx, tile, exit_dist)
+            {
+                valid.push(tile);
+                if valid.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if valid.is_empty() {
+            return None;
+        }
+        Some(valid[self.rng.range_usize(0, valid.len())])
     }
 
     fn try_build_fortification(
@@ -1504,13 +1651,13 @@ impl GameState {
         }
         let total_buildings = turrets + reactors + doors + walls + houses;
         let enemy_dir = self.nearest_enemy_dir(p_idx);
+        let profile = self.players[p_idx].profile;
 
         let mut choice: Option<(BuildingKind, (usize, usize), String)> = None;
 
         if post_victory {
-            // Peaceful expansion era: NO Reactors or Turrets — actively build Houses, Walls, and Doors!
             let max_r = (6 + (total_buildings / 10) as i32).min(14);
-            let want_door = doors == 0 || (walls + houses) >= doors * 4;
+            let want_door = doors == 0 || (walls + houses) >= doors * profile.door_wall_ratio;
             let want_house = houses <= walls;
 
             let order: [BuildingKind; 3] = if want_door {
@@ -1534,12 +1681,10 @@ impl GameState {
                 }
             }
         } else {
+            let _ = pers;
             let power_cap = reactors * REACTOR_POWER;
             let power_used = turrets * TURRET_POWER_COST;
-            let target_turrets = match pers {
-                AiPersonality::Balanced => 3,
-                _ => 2,
-            };
+            let target_turrets = profile.target_turrets;
             let target_reactors = ((target_turrets + REACTOR_POWER - 1) / REACTOR_POWER).max(1);
             let max_r = 5;
 
@@ -1587,8 +1732,8 @@ impl GameState {
             }
 
             if choice.is_none()
-                && (doors == 0 || walls >= doors * 4)
-                && (turrets >= 1 || soldiers >= 2 || enemy_near_base)
+                && (doors == 0 || walls >= doors * profile.door_wall_ratio)
+                && (turrets >= 1 || soldiers >= profile.fort_early_soldiers || enemy_near_base)
                 && spendable >= DOOR_COST
             {
                 if let Some(tile) =
@@ -1603,8 +1748,8 @@ impl GameState {
             }
 
             if choice.is_none()
-                && (doors >= 1 || turrets >= 1 || soldiers >= 2)
-                && walls < 18
+                && (doors >= 1 || turrets >= 1 || soldiers >= profile.fort_early_soldiers)
+                && walls < profile.max_walls
                 && spendable >= WALL_COST
             {
                 if let Some(tile) =
@@ -1643,13 +1788,14 @@ impl GameState {
         }
     }
 
-    fn find_best_resource_tile(
+    fn find_best_resource_tiles(
         &self,
         owner: usize,
         exclude_idx: usize,
         ux: f32,
         uy: f32,
-    ) -> Option<(usize, usize)> {
+        max_results: usize,
+    ) -> Vec<(usize, usize)> {
         let total = self.grid.width * self.grid.height;
         let mut assigned = vec![0u8; total];
         for (j, u) in self.units.iter().enumerate() {
@@ -1662,10 +1808,8 @@ impl GameState {
             }
         }
 
-        let mut best_free: Option<(usize, usize)> = None;
-        let mut best_free_score = f32::NEG_INFINITY;
-        let mut best_any: Option<(usize, usize)> = None;
-        let mut best_any_score = f32::NEG_INFINITY;
+        let mut free_candidates: Vec<((usize, usize), f32)> = Vec::new();
+        let mut fallback_candidates: Vec<((usize, usize), f32)> = Vec::new();
 
         for y in 0..self.grid.height {
             for x in 0..self.grid.width {
@@ -1683,22 +1827,50 @@ impl GameState {
                 let count = assigned[idx];
                 let base_score = res * 0.35 - dist * 2.1;
 
-                if count == 0 && base_score > best_free_score {
-                    best_free_score = base_score;
-                    best_free = Some((x, y));
-                }
-
-                if count < 2 {
-                    let crowded_score = base_score - (count as f32) * 40.0;
-                    if crowded_score > best_any_score {
-                        best_any_score = crowded_score;
-                        best_any = Some((x, y));
-                    }
+                if count == 0 {
+                    free_candidates.push(((x, y), base_score));
+                } else if count < 2 {
+                    fallback_candidates.push(((x, y), base_score - (count as f32) * 40.0));
                 }
             }
         }
 
-        best_free.or(best_any)
+        free_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        fallback_candidates
+            .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut out: Vec<(usize, usize)> = free_candidates
+            .into_iter()
+            .take(max_results)
+            .map(|(t, _)| t)
+            .collect();
+        if out.len() < max_results {
+            let need = max_results - out.len();
+            out.extend(fallback_candidates.into_iter().take(need).map(|(t, _)| t));
+        }
+        out
+    }
+
+    fn pick_patrol_tile(&mut self, owner: usize, radius: i32) -> Option<(usize, usize)> {
+        let (bx, by) = self.players[owner].base_tile;
+        for _ in 0..10 {
+            let dx = self.rng.range_usize(0, (radius * 2 + 1) as usize) as i32 - radius;
+            let dy = self.rng.range_usize(0, (radius * 2 + 1) as usize) as i32 - radius;
+            let nx = bx as i32 + dx;
+            let ny = by as i32 + dy;
+            if nx >= 0
+                && ny >= 0
+                && nx < self.grid.width as i32
+                && ny < self.grid.height as i32
+            {
+                let tx = nx as usize;
+                let ty = ny as usize;
+                if self.grid.is_walkable_for(tx, ty, owner) {
+                    return Some((tx, ty));
+                }
+            }
+        }
+        None
     }
 
     fn find_distant_rich_tile(
@@ -1815,7 +1987,7 @@ impl GameState {
                         category: DecisionCategory::Mining,
                         message: format!(
                             "Worker retreating from {} soldier",
-                            faction_short_name(enemy_owner)
+                            self.players[enemy_owner].short_name()
                         ),
                     });
                 }
@@ -1830,7 +2002,9 @@ impl GameState {
         match self.units[i].worker_state {
             WorkerState::Seeking => {
                 if self.units[i].repath_timer <= 0.0 {
-                    if let Some(target) = self.find_best_resource_tile(owner, i, wx, wy) {
+                    let candidates = self.find_best_resource_tiles(owner, i, wx, wy, 6);
+                    let mut assigned_target = false;
+                    for target in candidates {
                         if let Some(path) = self.grid.find_path_for(cur_tile, target, owner) {
                             let res = self.grid.resources[self.grid.idx(target.0, target.1)];
                             self.units[i].path = path;
@@ -1846,15 +2020,31 @@ impl GameState {
                                     ),
                                 });
                             }
-                        } else {
-                            self.units[i].repath_timer = 0.7;
+                            assigned_target = true;
+                            break;
                         }
-                    } else if self.units[i].carrying > 0.5 {
-                        self.units[i].worker_state = WorkerState::Returning;
-                        self.units[i].path.clear();
-                    } else {
-                        self.units[i].repath_timer = 0.7;
                     }
+                    if !assigned_target {
+                        if self.units[i].carrying > 0.5 {
+                            self.units[i].worker_state = WorkerState::Returning;
+                            self.units[i].path.clear();
+                        } else {
+                            self.units[i].repath_timer = 0.7 + self.rng.next_f32() * 0.4;
+                            if self.units[i].path.is_empty() {
+                                if let Some(pt) = self.pick_patrol_tile(owner, 6) {
+                                    if let Some(path) = self.grid.find_path_for(cur_tile, pt, owner)
+                                    {
+                                        self.units[i].path = path;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.units[i].worker_state == WorkerState::Seeking
+                    && !self.units[i].path.is_empty()
+                {
+                    self.move_unit_along_path(i, speed * 0.75, dt);
                 }
             }
             WorkerState::Mining(tx, ty) => {
@@ -1919,9 +2109,13 @@ impl GameState {
                     self.units[i].path.clear();
                 } else {
                     if self.units[i].path.is_empty() && self.units[i].repath_timer <= 0.0 {
-                        self.units[i].repath_timer = 0.7;
+                        self.units[i].repath_timer = 0.7 + self.rng.next_f32() * 0.35;
                         if let Some(path) = self.grid.find_path_for(cur_tile, base_tile, owner) {
                             self.units[i].path = path;
+                        } else if let Some(step_tile) =
+                            self.find_adjacent_walkable_tile(cur_tile, owner, bx, by)
+                        {
+                            self.units[i].path = vec![step_tile];
                         }
                     }
                     self.move_unit_along_path(i, speed, dt);
@@ -2014,7 +2208,7 @@ impl GameState {
                     message: format!(
                         "{} {} {} (d={:.1})",
                         verb,
-                        faction_short_name(target_owner),
+                        self.players[target_owner].short_name(),
                         tname,
                         dist
                     ),
@@ -2121,7 +2315,7 @@ impl GameState {
                             category: DecisionCategory::Combat,
                             message: format!(
                                 "Attacking {} base (HP {:.0}/{:.0})",
-                                faction_short_name(target_p),
+                                self.players[target_p].short_name(),
                                 self.players[target_p].base_hp,
                                 self.players[target_p].base_max_hp
                             ),
@@ -2195,7 +2389,7 @@ impl GameState {
                                 category: DecisionCategory::Combat,
                                 message: format!(
                                     "Assaulting {} base (d={:.1}, HP {:.0}/{:.0})",
-                                    faction_short_name(target_p),
+                                    self.players[target_p].short_name(),
                                     dist,
                                     self.players[target_p].base_hp,
                                     self.players[target_p].base_max_hp
@@ -2206,6 +2400,9 @@ impl GameState {
                     }
                 }
             }
+        } else if self.units[i].path.is_empty() && self.units[i].repath_timer <= 0.0 {
+            self.units[i].repath_timer = 1.2 + self.rng.next_f32() * 1.0;
+            move_goal = self.pick_patrol_tile(owner, 7);
         }
 
         if let Some(goal) = move_goal {
@@ -2220,6 +2417,8 @@ impl GameState {
                 }
             }
             self.move_unit_along_path(i, speed, dt);
+        } else if !self.units[i].path.is_empty() {
+            self.move_unit_along_path(i, speed * 0.65, dt);
         }
     }
 
@@ -2403,9 +2602,90 @@ impl GameState {
                     }
                 }
 
-                let prefer_assault = near_soldiers >= 2
+                let prefer_assault = !self.players[owner].profile.prefer_mining_shuttle
+                    && near_soldiers >= 2
                     && (self.players[owner].personality == AiPersonality::Aggressive
                         || near_soldiers >= near_workers);
+
+                // First check if distant returning/full workers need a ride back to base
+                let max_carry = 22.0 * self.players[owner].carry_mult;
+                let reserved_pickups: Vec<(f32, f32)> = self
+                    .units
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, other)| {
+                        if j == i
+                            || !other.alive
+                            || other.owner != owner
+                            || other.kind != UnitKind::Plane
+                        {
+                            return None;
+                        }
+                        match other.plane_state {
+                            PlaneState::Loading {
+                                mission: PlaneMission::Pickup,
+                                target_x,
+                                target_y,
+                                ..
+                            }
+                            | PlaneState::InTransit {
+                                mission: PlaneMission::Pickup,
+                                target_x,
+                                target_y,
+                            } => Some((target_x, target_y)),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                let mut pickup_candidate: Option<(f32, f32, f32)> = None;
+                let reserve_r_sq = PLANE_RESERVE_RADIUS * PLANE_RESERVE_RADIUS;
+                for (j, other) in self.units.iter().enumerate() {
+                    if j == i
+                        || !other.alive
+                        || other.owner != owner
+                        || other.kind != UnitKind::Worker
+                    {
+                        continue;
+                    }
+                    let d_home =
+                        ((other.x - base_x).powi(2) + (other.y - base_y).powi(2)).sqrt();
+                    let needs_ride =
+                        d_home >= 8.0 && (other.worker_state == WorkerState::Returning || other.carrying >= max_carry * 0.65);
+                    if !needs_ride {
+                        continue;
+                    }
+                    if reserved_pickups.iter().any(|&(rx, ry)| {
+                        (other.x - rx).powi(2) + (other.y - ry).powi(2) < reserve_r_sq
+                    }) {
+                        continue;
+                    }
+                    let d_plane = ((other.x - ux).powi(2) + (other.y - uy).powi(2)).sqrt();
+                    let score = other.carrying * 2.0 + d_home - d_plane * 0.4;
+                    if pickup_candidate.map_or(true, |(_, _, bs)| score > bs) {
+                        pickup_candidate = Some((other.x, other.y, score));
+                    }
+                }
+                if !prefer_assault {
+                    if let Some((px, py, _)) = pickup_candidate {
+                        self.units[i].plane_state = PlaneState::InTransit {
+                            mission: PlaneMission::Pickup,
+                            target_x: px,
+                            target_y: py,
+                        };
+                        if self.units[i].decision_cooldown <= 0.0 {
+                            self.units[i].decision_cooldown = 5.0;
+                            actions.push(SimAction::LogDecision {
+                                player_idx: owner,
+                                category: DecisionCategory::Transport,
+                                message: format!(
+                                    "Plane dispatched Pickup shuttle -> ({:.0},{:.0})",
+                                    px, py
+                                ),
+                            });
+                        }
+                        return;
+                    }
+                }
 
                 if prefer_assault {
                     if let Some((enemy_id, enemy_dist)) = closest_enemy {
@@ -2429,7 +2709,7 @@ impl GameState {
                                     category: DecisionCategory::Transport,
                                     message: format!(
                                         "Plane queued Assault airlift -> {}",
-                                        faction_short_name(enemy_id)
+                                        self.players[enemy_id].short_name()
                                     ),
                                 });
                             }
@@ -2529,26 +2809,39 @@ impl GameState {
                     let matches = match (mission, other.kind) {
                         (PlaneMission::Assault, UnitKind::Soldier) => true,
                         (PlaneMission::Mining, UnitKind::Worker) => true,
+                        (PlaneMission::Pickup, UnitKind::Worker) => true,
                         _ => false,
                     };
                     if !matches {
                         continue;
                     }
-                    if other.kind == UnitKind::Worker && other.carrying > 12.0 {
+                    if mission == PlaneMission::Mining && other.carrying > 12.0 {
                         continue;
                     }
                     let d_plane = ((other.x - ux).powi(2) + (other.y - uy).powi(2)).sqrt();
                     let d_target =
                         ((other.x - target_x).powi(2) + (other.y - target_y).powi(2)).sqrt();
-                    let score = d_plane
-                        + if other.kind == UnitKind::Worker {
-                            other.carrying * 0.35
-                        } else {
-                            0.0
-                        };
-                    if d_plane < 12.0 && d_target > 6.5 {
+                    if mission == PlaneMission::Pickup {
+                        let d_home =
+                            ((other.x - base_x).powi(2) + (other.y - base_y).powi(2)).sqrt();
+                        if d_home < 7.0 || d_plane > 8.0 {
+                            continue;
+                        }
+                        let score = d_plane - other.carrying * 0.5;
                         if candidate.map_or(true, |(_, _, bs)| score < bs) {
                             candidate = Some((j, d_plane, score));
+                        }
+                    } else {
+                        let score = d_plane
+                            + if other.kind == UnitKind::Worker {
+                                other.carrying * 0.35
+                            } else {
+                                0.0
+                            };
+                        if d_plane < 12.0 && d_target > 6.5 {
+                            if candidate.map_or(true, |(_, _, bs)| score < bs) {
+                                candidate = Some((j, d_plane, score));
+                            }
                         }
                     }
                 }
@@ -2569,6 +2862,23 @@ impl GameState {
                         target_y,
                         wait_timer: new_timer,
                     };
+                } else if mission == PlaneMission::Pickup && cargo_len > 0 {
+                    // Loaded returning workers -> fly straight home to unload & deposit
+                    self.units[i].plane_state = PlaneState::InTransit {
+                        mission: PlaneMission::Pickup,
+                        target_x: base_x,
+                        target_y: base_y,
+                    };
+                    actions.push(SimAction::LogDecision {
+                        player_idx: owner,
+                        category: DecisionCategory::Transport,
+                        message: format!(
+                            "Plane returning {}/{} workers to base",
+                            cargo_len, PLANE_CAPACITY
+                        ),
+                    });
+                } else if mission == PlaneMission::Pickup && new_timer <= 0.0 {
+                    self.units[i].plane_state = PlaneState::Returning;
                 } else if cargo_len >= 2 {
                     self.units[i].plane_state = PlaneState::InTransit {
                         mission,
@@ -2631,7 +2941,19 @@ impl GameState {
                 target_y,
             } => {
                 let dist = self.fly_towards(i, target_x, target_y, speed, dt);
-                if dist < 1.0 {
+                let d_target_home =
+                    ((target_x - base_x).powi(2) + (target_y - base_y).powi(2)).sqrt();
+                if mission == PlaneMission::Pickup && d_target_home > 3.0 {
+                    // Arrived at distant workers -> switch to Loading to pick them up
+                    if dist < 2.5 {
+                        self.units[i].plane_state = PlaneState::Loading {
+                            mission: PlaneMission::Pickup,
+                            target_x: base_x,
+                            target_y: base_y,
+                            wait_timer: 5.5,
+                        };
+                    }
+                } else if dist < 1.0 {
                     actions.push(SimAction::UnloadPlane {
                         plane_idx: i,
                         tx: target_x,
@@ -2642,8 +2964,57 @@ impl GameState {
                 }
             }
             PlaneState::Returning => {
+                if !self.units[i].plane_retreating
+                    && self.units[i].cargo.len() < PLANE_CAPACITY
+                    && dist_home >= 8.0
+                {
+                    let max_carry = 22.0 * self.players[owner].carry_mult;
+                    if let Some((j, wx, wy, d_plane)) = self
+                        .units
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, other)| {
+                            if j == i
+                                || !other.alive
+                                || other.owner != owner
+                                || other.kind != UnitKind::Worker
+                            {
+                                return None;
+                            }
+                            let d_h = ((other.x - base_x).powi(2) + (other.y - base_y).powi(2)).sqrt();
+                            let d_p = ((other.x - ux).powi(2) + (other.y - uy).powi(2)).sqrt();
+                            if d_h >= 8.0
+                                && d_p < 5.0
+                                && (other.worker_state == WorkerState::Returning
+                                    || other.carrying >= max_carry * 0.7)
+                            {
+                                Some((j, other.x, other.y, d_p))
+                            } else {
+                                None
+                            }
+                        })
+                        .min_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+                    {
+                        self.fly_towards(i, wx, wy, speed, dt);
+                        if d_plane <= 1.25 {
+                            actions.push(SimAction::BoardUnit {
+                                plane_idx: i,
+                                passenger_idx: j,
+                            });
+                        }
+                        return;
+                    }
+                }
                 let dist = self.fly_towards(i, base_x, base_y, speed, dt);
                 if dist < 2.2 {
+                    if !self.units[i].cargo.is_empty() {
+                        actions.push(SimAction::UnloadPlane {
+                            plane_idx: i,
+                            tx: base_x,
+                            ty: base_y,
+                            mission: PlaneMission::Pickup,
+                        });
+                    }
                     self.units[i].plane_state = PlaneState::Idle;
                 }
             }
@@ -2681,12 +3052,7 @@ impl GameState {
                 self.players[p_idx].total_tribute_sent += quota;
 
                 let surplus = self.players[p_idx].resources;
-                let threshold = match self.players[p_idx].personality {
-                    AiPersonality::TributeHunter => bonus_min,
-                    AiPersonality::Economic => bonus_min + 20.0,
-                    AiPersonality::Balanced => bonus_min + 35.0,
-                    AiPersonality::Aggressive => bonus_min + 55.0,
-                };
+                let threshold = bonus_min + self.players[p_idx].profile.bonus_threshold_extra;
 
                 if surplus >= threshold {
                     self.players[p_idx].resources -= bonus_min;
@@ -2793,22 +3159,9 @@ impl GameState {
                 }
             }
             RewardKind::TerraEnricher => {
-                for dy in -4..=4 {
-                    for dx in -4..=4 {
-                        let nx = bx as i32 + dx;
-                        let ny = by as i32 + dy;
-                        if nx >= 0
-                            && ny >= 0
-                            && (nx as usize) < self.grid.width
-                            && (ny as usize) < self.grid.height
-                        {
-                            let idx = self.grid.idx(nx as usize, ny as usize);
-                            if !self.grid.rocks[idx] {
-                                self.grid.resources[idx] = MAX_TILE_RESOURCE;
-                            }
-                        }
-                    }
-                }
+                // Boost extraction efficiency instead of resetting depleted tiles to 100/100
+                self.players[p_idx].mining_mult *= 1.15;
+                self.players[p_idx].carry_mult *= 1.15;
             }
         }
 
@@ -2954,11 +3307,14 @@ mod tests {
         let mut players = Vec::new();
         for i in 0..num_players {
             let base_tile = if i == 0 { (4, 4) } else { (map_size - 5, map_size - 5) };
+            let profile = faction_profile(i);
             players.push(Player {
                 id: i,
-                name: faction_name(i).to_string(),
-                color: player_palette(i),
-                personality: AiPersonality::Balanced,
+                faction_id: i,
+                profile,
+                name: profile.name.to_string(),
+                color: profile.color,
+                personality: profile.personality,
                 alive: true,
                 eliminated_reason: String::new(),
                 base_tile,
@@ -2982,11 +3338,14 @@ mod tests {
                 speed_mult: 1.0,
                 power_produced: 0,
                 power_used: 0,
+                house_income_rate: 0.0,
             });
         }
         let (q, step) = quota_for_map(map_size);
+        let selected_factions: Vec<usize> = (0..num_players).collect();
         GameState {
             seed: 1,
+            selected_factions,
             rng: SeededRng::new(1),
             grid,
             players,
@@ -3217,7 +3576,7 @@ mod tests {
         for _ in 0..3 {
             st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
         }
-        for _ in 0..2 {
+        for _ in 0..3 {
             st.units.push(GameState::make_unit(0, UnitKind::Soldier, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
         }
 
@@ -3259,7 +3618,7 @@ mod tests {
         assert_eq!(turrets_after, 0);
         assert_eq!(houses_after, 2);
 
-        // Even with 20 workers already, post-victory AI has NO worker cap and focuses on workers.
+        // Even with 20 workers already, post-victory AI has NO worker cap and focuses on workers & planes.
         st.cycle_timer = 30.0;
         st.players[0].resources = 500.0;
         st.players[0].build_cooldown = 0.0;
@@ -3267,10 +3626,14 @@ mod tests {
         for _ in 0..20 {
             st.units.push(GameState::make_unit(0, UnitKind::Worker, 18.5, 18.5, 1.0));
         }
+        // Provide enough planes so the next post-victory unit chosen is a Worker
+        for _ in 0..7 {
+            st.units.push(GameState::make_unit(0, UnitKind::Plane, 18.5, 18.5, 1.0));
+        }
 
         st.update_ai_production(0.05);
         assert_eq!(st.count_units().0[0], 21, "post-victory worker cap must be removed");
-        assert_eq!(st.count_units().1[0], 0, "post-victory AI should focus on workers, not soldiers");
+        assert_eq!(st.count_units().1[0], 0, "post-victory AI should focus on workers/planes, not soldiers");
 
         // Must only build Houses, Walls, or Doors — never Reactors or Turrets.
         let new_r = st
@@ -3298,5 +3661,165 @@ mod tests {
         assert_eq!(new_r, 0);
         assert_eq!(new_t, 0);
         assert!(total_peace >= 4, "winner should actively build houses/walls/doors");
+    }
+
+    #[test]
+    fn door_only_placed_in_pass_through_gaps_never_inside_walls() {
+        let mut st = test_state(20, 2);
+        // Valid horizontal gate: walls above and below (5,4) and (5,6), open left (4,5) and right (6,5)
+        assert!(st.place_building(0, BuildingKind::Wall, (5, 4)));
+        assert!(st.place_building(0, BuildingKind::Wall, (5, 6)));
+        assert!(st.is_valid_door_tile((5, 5), 0));
+
+        // Dead-end alcove (3 walls around (9,5)) -> NOT valid for a door
+        assert!(st.place_building(0, BuildingKind::Wall, (9, 4)));
+        assert!(st.place_building(0, BuildingKind::Wall, (9, 6)));
+        assert!(st.place_building(0, BuildingKind::Wall, (10, 5)));
+        assert!(!st.is_valid_door_tile((9, 5), 0));
+
+        // Open field with 0 walls -> NOT valid for a door
+        assert!(!st.is_valid_door_tile((14, 14), 0));
+
+        // Building a wall next to an existing Door must be blocked
+        assert!(st.place_building(0, BuildingKind::Door, (5, 5)));
+        assert!(st.would_block_existing_door((4, 5), 0));
+        assert!(st.would_block_existing_door((6, 5), 0));
+    }
+
+    #[test]
+    fn houses_generate_passive_income() {
+        let mut st = test_state(20, 2);
+        st.players[0].resources = 100.0;
+        st.players[0].build_cooldown = 10.0;
+        st.players[0].fort_cooldown = 10.0;
+        assert!(st.place_building(0, BuildingKind::House, (7, 7)));
+        assert!(st.place_building(0, BuildingKind::House, (9, 7)));
+
+        st.step_simulation(1.0);
+        assert!(
+            (st.players[0].house_income_rate - 2.0 * HOUSE_INCOME_PER_SEC).abs() < 0.01,
+            "expected house_income_rate = {}",
+            2.0 * HOUSE_INCOME_PER_SEC
+        );
+        assert!(
+            (st.players[0].resources - (100.0 + 2.0 * HOUSE_INCOME_PER_SEC)).abs() < 0.01,
+            "expected passive income to be added to resources, got {}",
+            st.players[0].resources
+        );
+    }
+
+    #[test]
+    fn workers_skip_unreachable_resource_and_stay_active() {
+        let mut st = test_state(20, 2);
+        // Deplete everything except an unreachable rock-boxed tile (10,10) and a reachable tile (6,4)
+        for v in &mut st.grid.resources {
+            *v = 0.0;
+        }
+        let r_unreach = st.grid.idx(10, 10);
+        st.grid.resources[r_unreach] = 100.0;
+        for (rx, ry) in [(9, 10), (11, 10), (10, 9), (10, 11)] {
+            let i = st.grid.idx(rx, ry);
+            st.grid.rocks[i] = true;
+        }
+        let r_reach = st.grid.idx(6, 4);
+        st.grid.resources[r_reach] = 80.0;
+
+        // Place worker right next to the boxed-in tile so Euclidean score favors (10,10) first
+        let w = GameState::make_unit(0, UnitKind::Worker, 8.5, 10.5, 1.0);
+        st.units.push(w);
+
+        st.step_simulation(0.05);
+        assert_eq!(
+            st.units[0].worker_state,
+            WorkerState::Mining(6, 4),
+            "worker should skip unreachable tile (10,10) and pick reachable (6,4)"
+        );
+    }
+
+    #[test]
+    fn terra_enricher_does_not_reset_tiles_to_max() {
+        let mut st = test_state(20, 2);
+        let (bx, by) = st.players[0].base_tile;
+        let idx = st.grid.idx(bx + 1, by);
+        st.grid.resources[idx] = 12.0;
+        st.players[0].rewards = vec![
+            RewardKind::HyperDrills,
+            RewardKind::AegisArmor,
+            RewardKind::PlasmaRifles,
+            RewardKind::OrbitalDrop,
+            RewardKind::IonThrusters,
+        ];
+        st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        let old_mult = st.players[0].mining_mult;
+
+        st.grant_unique_reward(0, 60.0);
+        assert!(
+            (st.grid.resources[idx] - 12.0).abs() < 0.01,
+            "Terra-Enricher must not snap depleted tiles back to 100/100"
+        );
+        assert!(st.players[0].mining_mult > old_mult);
+    }
+
+    #[test]
+    fn post_victory_builds_planes_and_workers_without_cap() {
+        let mut st = test_state(28, 2);
+        st.players[1].alive = false;
+        st.check_winner();
+        assert!(st.winner_announced);
+        st.cycle_timer = 30.0;
+        st.players[0].resources = 500.0;
+        st.players[0].build_cooldown = 0.0;
+        st.players[0].plane_rebuild_cooldown = 0.0;
+
+        for _ in 0..20 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, 4.5, 4.5, 1.0));
+        }
+        for _ in 0..5 {
+            st.units.push(GameState::make_unit(0, UnitKind::Plane, 4.5, 4.5, 1.0));
+        }
+
+        // With 20 workers and 5 planes (20 >= 5*3 + 2), AI must build Plane #6 (no cap!)
+        st.update_ai_production(0.05);
+        assert_eq!(st.count_units().2[0], 6, "post-victory plane cap must be removed");
+    }
+
+    #[test]
+    fn plane_picks_up_distant_returning_workers_and_brings_them_home() {
+        let mut st = test_state(32, 2);
+        let (bx, by) = st.players[0].base_tile;
+        let plane = GameState::make_unit(0, UnitKind::Plane, bx as f32 + 0.5, by as f32 + 0.5, 1.0);
+        st.units.push(plane);
+
+        let mut worker = GameState::make_unit(0, UnitKind::Worker, 20.5, 20.5, 1.0);
+        worker.carrying = 20.0;
+        worker.worker_state = WorkerState::Returning;
+        st.units.push(worker);
+
+        st.step_simulation(0.05);
+        assert!(
+            matches!(
+                st.units[0].plane_state,
+                PlaneState::InTransit {
+                    mission: PlaneMission::Pickup,
+                    ..
+                }
+            ),
+            "idle plane should fly out to pick up distant returning worker, got {:?}",
+            st.units[0].plane_state
+        );
+    }
+
+    #[test]
+    fn faction_profiles_have_distinct_scripts() {
+        let crimson = faction_profile(0);
+        let cobalt = faction_profile(1);
+        let emerald = faction_profile(2);
+        let solar = faction_profile(3);
+        let amethyst = faction_profile(4);
+        assert_ne!(crimson.archetype, cobalt.archetype);
+        assert!(emerald.target_workers > crimson.target_workers);
+        assert!(cobalt.max_walls > crimson.max_walls);
+        assert_eq!(solar.bonus_threshold_extra, 0.0);
+        assert_eq!(amethyst.target_planes, 3);
     }
 }

@@ -41,6 +41,10 @@ impl GameState {
                             Color::from_rgba(40, 35, 32, 255),
                         );
                     }
+                } else if let TileOccupant::Building { owner, .. } = self.grid.occupants[idx] {
+                    let fc = self.players[owner].color;
+                    let tile_col = Color::new(fc.r * 0.45, fc.g * 0.45, fc.b * 0.45, 1.0);
+                    draw_rectangle(sx, sy, tp, tp, tile_col);
                 } else {
                     let ratio = (self.grid.resources[idx] / MAX_TILE_RESOURCE).clamp(0.0, 1.0);
                     let shade = (14.0 + ratio * 241.0) as u8;
@@ -403,13 +407,13 @@ impl GameState {
                         BuildingKind::Reactor => " [+2 Pwr]",
                         BuildingKind::Door => " [Own Pass]",
                         BuildingKind::Wall => " [Blocks Enemy]",
-                        BuildingKind::House => " [Civic]",
+                        BuildingKind::House => " [+1.5/s]",
                     };
                     format!(
                         "({}, {}) | {} {}{} {:.0}/{:.0}",
                         tx,
                         ty,
-                        faction_short_name(b.owner),
+                        faction_short_name(self.players[b.owner].faction_id),
                         b.kind.name(),
                         extra,
                         b.hp,
@@ -577,7 +581,7 @@ impl GameState {
             if p.alive {
                 draw_text(&p.name, px + 11.0, y + 16.0, 16.0, WHITE);
                 draw_text(
-                    p.personality.label(),
+                    p.profile.archetype,
                     px + 125.0,
                     y + 16.0,
                     13.0,
@@ -613,7 +617,14 @@ impl GameState {
                     Color::from_rgba(195, 205, 220, 255),
                 );
 
-                let stats = format!("M:{:.0} T:{:.0}", p.total_mined, p.total_tribute_sent);
+                let stats = if p.house_income_rate > 0.0 {
+                    format!(
+                        "M:{:.0} T:{:.0} +{:.1}/s",
+                        p.total_mined, p.total_tribute_sent, p.house_income_rate
+                    )
+                } else {
+                    format!("M:{:.0} T:{:.0}", p.total_mined, p.total_tribute_sent)
+                };
                 if !p.rewards.is_empty() {
                     let tags: Vec<&str> = p.rewards.iter().map(|r| r.short_tag()).collect();
                     draw_text(

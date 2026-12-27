@@ -1,5 +1,5 @@
 use crate::game::GameState;
-use crate::types::{quota_for_map, GameConfig};
+use crate::types::{faction_profile, quota_for_map, GameConfig};
 use macroquad::prelude::*;
 
 pub fn ui_button(x: f32, y: f32, w: f32, h: f32, label: &str, active: bool) -> bool {
@@ -54,8 +54,8 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> Option<GameState> {
 
     let sw = screen_width();
     let sh = screen_height();
-    let panel_w = 540.0;
-    let panel_h = 416.0;
+    let panel_w = 560.0;
+    let panel_h = 468.0;
     let px = (sw - panel_w) * 0.5;
     let py = (sh - panel_h) * 0.5;
 
@@ -128,33 +128,82 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> Option<GameState> {
     y += 68.0;
 
     draw_text(
-        &format!("AI PLAYERS: {}", cfg.num_players),
+        &format!("AI FACTIONS ({}/8 selected, min 2):", cfg.selected_factions.len()),
         left,
         y,
         17.0,
         WHITE,
     );
     y += 10.0;
-    for n in 2..=8 {
-        let idx = n - 2;
-        if ui_button(
-            left + idx as f32 * 67.0,
-            y,
-            60.0,
-            34.0,
-            &format!("{}", n),
-            cfg.num_players == n,
-        ) {
-            cfg.num_players = n;
+    let (mx, my) = mouse_position();
+    let chip_w = 116.0;
+    let chip_h = 42.0;
+    let chip_gap = 8.0;
+    for fid in 0..8usize {
+        let prof = faction_profile(fid);
+        let col_idx = fid % 4;
+        let row_idx = fid / 4;
+        let cx = left + col_idx as f32 * (chip_w + chip_gap);
+        let cy = y + row_idx as f32 * (chip_h + chip_gap);
+        let selected = cfg.selected_factions.contains(&fid);
+        let hovered = mx >= cx && mx <= cx + chip_w && my >= cy && my <= cy + chip_h;
+        let bg = if selected {
+            Color::new(prof.color.r * 0.42, prof.color.g * 0.42, prof.color.b * 0.42, 1.0)
+        } else if hovered {
+            Color::from_rgba(44, 52, 70, 255)
+        } else {
+            Color::from_rgba(24, 29, 42, 255)
+        };
+        draw_rectangle(cx, cy, chip_w, chip_h, bg);
+        draw_rectangle(cx, cy, 5.0, chip_h, prof.color);
+        draw_rectangle_lines(
+            cx,
+            cy,
+            chip_w,
+            chip_h,
+            if selected { 1.8 } else { 1.0 },
+            if selected { prof.color } else { Color::from_rgba(70, 82, 108, 255) },
+        );
+        draw_text(
+            prof.short_name,
+            cx + 11.0,
+            cy + 18.0,
+            15.0,
+            if selected { WHITE } else { Color::from_rgba(165, 175, 195, 255) },
+        );
+        draw_text(
+            prof.archetype,
+            cx + 11.0,
+            cy + 34.0,
+            12.0,
+            if selected {
+                Color::from_rgba(225, 232, 245, 255)
+            } else {
+                Color::from_rgba(115, 125, 145, 255)
+            },
+        );
+        if hovered && is_mouse_button_pressed(MouseButton::Left) {
+            if selected {
+                if cfg.selected_factions.len() > 2 {
+                    cfg.selected_factions.retain(|&id| id != fid);
+                }
+            } else {
+                cfg.selected_factions.push(fid);
+                cfg.selected_factions.sort_unstable();
+            }
         }
     }
-    y += 64.0;
+    y += 108.0;
 
-    if ui_button(left + 94.0, y, 280.0, 44.0, "LAUNCH SIMULATION", true)
+    if ui_button(left + 104.0, y, 280.0, 44.0, "LAUNCH SIMULATION", true)
         || is_key_pressed(KeyCode::Enter)
     {
         let seed = cfg.seed_input.parse::<u64>().unwrap_or(0);
-        return Some(GameState::new(seed, cfg.map_size, cfg.num_players));
+        return Some(GameState::new_with_factions(
+            seed,
+            cfg.map_size,
+            &cfg.selected_factions,
+        ));
     }
 
     None

@@ -22,7 +22,7 @@ Any faction that fails to accumulate the required amount of resources is automat
 - **Plasma Rifles (`PLS`)** — increases the damage and firing range of soldiers. 
 - **Ion Thrusters (`THR`)** — increases the movement speed of ground and air units. 
 - **Orbital Drop (`DRP`)** — instantly deploys reinforcements (2 soldiers and 1 worker with `+15%` bonus HP). 
-- **Terra-Enricher (`TER`)** — restores resources to their maximum level around the base.
+- **Terra-Enricher (`TER`)** — permanently boosts extraction speed and carrying capacity (`+15%` each) without snapping depleted tiles back to `100/100`.
 
 ## Units
 
@@ -34,26 +34,30 @@ Any faction that fails to accumulate the required amount of resources is automat
 
 ### Aircraft Logic
 - **Assault** — picks up soldiers from its own base, flies over cliffs, and deploys them near the nearest enemy base.
-- **Mining** — picks up workers and transports them to distant, resource-rich deposits. Each active Mining plane reserves its target area so multiple planes do not haul workers to the same spot. - **On-board Indicators** — three cargo slots are displayed beneath the aircraft (a green dot represents a worker, a white dot represents a soldier, and an empty circle indicates an available slot).
+- **Mining & Return Pickup** — picks up workers and transports them to distant, resource-rich deposits; idle or returning planes also pick up distant full/returning workers and fly them back to base. Each active Mining/Pickup plane reserves its target area so multiple planes do not duplicate trips. - **On-board Indicators** — three cargo slots are displayed beneath the aircraft (a green dot represents a worker, a white dot represents a soldier, and an empty circle indicates an available slot).
 - **Low HP Retreat & Repair** — when HP drops below `30%`, the plane drops its cargo and retreats to base for repair (`8s` minimum cooldown, repairing up to `>= 75%` HP) before accepting new passengers or missions.
 - **Upon Being Shot Down** — passengers perform an emergency ejection to the nearest traversable tile, sustaining a loss of HP (if only impassable terrain, such as cliffs, is nearby, the unit is lost), and the faction waits `18s` before rebuilding a plane.
 
-## AI Personalities
+## Named AI Factions (Selectable in Menu)
 
-Each faction is randomly assigned one of the following strategies:
-- **Balanced** — maintains a balance between the economy, military, aircraft, and tribute reserves.
-- **Aggressive** — prioritizes soldiers and transport aircraft (2 planes), with a lower threshold for the number of workers.
-- **Economic** — focuses on a higher number of workers (7) and is more inclined to invest in tribute bonuses.
-- **Tribute Hunter** — accumulates a large reserve in advance to consistently claim rewards for additional tribute.
+Before launching a simulation, toggle which of the 8 AI factions participate (minimum 2). Each faction has its own archetype, economy targets, fortification limits/geometry, and air/tribute script:
+- **Crimson (`Warlord`)** — Aggressive rush, forward-angled walls (`12`), `3` turrets, skips bonus tribute unless huge surplus.
+- **Cobalt (`Architect`)** — Balanced master builder, extra walls (`24`) and `4` turrets, early reactors.
+- **Emerald (`Harvester`)** — Booming economy (`8` workers), prefers Mining shuttles, light walls (`10`) with more doors.
+- **Solar (`Inquisitor`)** — Tribute Hunter, claims bonus rewards immediately (`+0` threshold), sheltered defenses.
+- **Amethyst (`Skywright`)** — Airborne specialist (`3` planes), Mining logistics, agile skirmish style.
+- **Ember (`Pyromancer`)** — Ultra-aggressive rusher (`4` workers), minimal walls (`8`), forward-pushed turrets.
+- **Teal (`Sentinel`)** — Turtle defender, maximum walls (`26`) and `4` turrets built early.
+- **Nova (`Vanguard`)** — Balanced high-tech expansion (`6` workers, `2` planes, aggressive bonus hunting).
 
 ### Base Fortifications (Cycle 2+)
 - **Organic Layout** — instead of a rigid square, each AI chooses placement dynamically based on terrain (hugging natural rocks and existing walls), enemy direction (turrets face enemies, reactors shelter behind the base), spacing, and per-faction angular waves.
 - **Wall** (`15`, `260 HP`) — blocks ground movement and blocks enemy projectiles/lasers (friendly units and turrets can shoot out through their own walls).
-- **Door** (`20`, `200 HP`) — built into openings along walls/rocks. Owning AI's units pass through freely; enemy units and projectiles are blocked.
+- **Door** (`20`, `200 HP`) — built strictly as a pass-through gate between opposite open sides with walls/rocks on the perpendicular sides (never inside solid walls). Owning AI's units pass through freely; enemy units and projectiles are blocked.
 - **Turret** (`55`, `180 HP`) — stationary defense (`range 5.2`, `18 dmg`, requires `1` power). Fires at enemy ground units and aircraft when powered.
 - **Reactor** (`65`, `220 HP`) — generates `2` power capacity to keep turrets online. If reactors are destroyed, excess turrets shut down.
-- **House** (`20`, `150 HP`) — decorative civic building with no special function.
-- **Post-Victory Continuation (Peace Era)** — when one AI remains, the victory banner is shown and logged once, and the simulation keeps running: all surviving Reactors and Turrets of the winner are replaced with **Houses**, the worker cap is removed (AI focuses on producing workers), and the AI actively expands its settlement with **Walls, Houses, and Doors**.
+- **House** (`20`, `150 HP`) — generates passive income (`+1.5/s`) for the faction.
+- **Post-Victory Continuation (Peace Era)** — when one AI remains, the victory banner is shown and logged once, and the simulation keeps running: all surviving Reactors and Turrets of the winner are replaced with **Houses**, both **worker and plane caps are removed**, and the AI actively expands its settlement with **Walls, Houses, and Doors**.
 
 ## AI Decision Log Window (Separate Window)
 

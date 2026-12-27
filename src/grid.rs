@@ -88,6 +88,48 @@ impl Grid {
         self.occupants[idx] = occupant;
     }
 
+    /// Returns true if `base` can still reach at least one walkable tile outside `min_dist`
+    /// (treating the owner's own Doors as walkable) when `blocked_tile` is temporarily blocked.
+    pub fn base_has_open_exit(
+        &self,
+        base: (usize, usize),
+        owner: usize,
+        blocked_tile: (usize, usize),
+        min_dist: i32,
+    ) -> bool {
+        let total = self.width * self.height;
+        let mut visited = vec![false; total];
+        let mut queue = VecDeque::new();
+        visited[self.idx(base.0, base.1)] = true;
+        queue.push_back(base);
+
+        while let Some((x, y)) = queue.pop_front() {
+            let dx_b = (x as i32 - base.0 as i32).abs();
+            let dy_b = (y as i32 - base.1 as i32).abs();
+            if dx_b.max(dy_b) >= min_dist {
+                return true;
+            }
+            for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x as i32 + dx;
+                let ny = y as i32 + dy;
+                if nx < 0 || ny < 0 || nx >= self.width as i32 || ny >= self.height as i32 {
+                    continue;
+                }
+                let ux = nx as usize;
+                let uy = ny as usize;
+                if (ux, uy) == blocked_tile {
+                    continue;
+                }
+                let idx = self.idx(ux, uy);
+                if !visited[idx] && self.is_walkable_for(ux, uy, owner) {
+                    visited[idx] = true;
+                    queue.push_back((ux, uy));
+                }
+            }
+        }
+        false
+    }
+
     pub fn clear_area(&mut self, cx: usize, cy: usize, radius: i32, enrich_ring: bool) {
         for dy in -radius..=radius {
             for dx in -radius..=radius {

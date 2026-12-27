@@ -40,11 +40,19 @@ impl LogWindowHandle {
         }
     }
 
-    pub fn reset(&mut self, seed: u64, map_size: usize, num_players: usize) {
+    pub fn reset(&mut self, seed: u64, map_size: usize, selected_factions: &[usize]) {
         self.writer = None;
         if let Ok(file) = File::create(&self.path) {
             let mut writer = BufWriter::new(file);
-            let _ = writeln!(writer, "META\t{}\t{}\t{}", seed, map_size, num_players);
+            let roster: Vec<String> = selected_factions.iter().map(|id| id.to_string()).collect();
+            let _ = writeln!(
+                writer,
+                "META\t{}\t{}\t{}\t{}",
+                seed,
+                map_size,
+                selected_factions.len(),
+                roster.join(",")
+            );
             let _ = writer.flush();
             self.writer = Some(writer);
         }
@@ -154,6 +162,7 @@ fn poll_ipc_file(
     partial: &mut String,
     entries: &mut Vec<AiDecisionEntry>,
     meta: &mut (u64, usize, usize),
+    roster: &mut Vec<usize>,
     cleared_count: &mut usize,
 ) {
     let Ok(metadata) = fs::metadata(path) else {
@@ -196,6 +205,17 @@ fn poll_ipc_file(
             let map_size = parts[2].parse::<usize>().unwrap_or(0);
             let num_players = parts[3].parse::<usize>().unwrap_or(4);
             *meta = (seed, map_size, num_players);
+            roster.clear();
+            if parts.len() >= 5 && !parts[4].is_empty() {
+                for tok in parts[4].split(',') {
+                    if let Ok(fid) = tok.parse::<usize>() {
+                        roster.push(fid);
+                    }
+                }
+            }
+            if roster.is_empty() {
+                *roster = (0..num_players.min(8)).collect();
+            }
         } else if parts.first() == Some(&"ENTRY") && parts.len() >= 6 {
             let cycle = parts[1].parse::<u32>().unwrap_or(1);
             let time_in_sim = parts[2].parse::<f32>().unwrap_or(0.0);
@@ -203,13 +223,14 @@ fn poll_ipc_file(
             let Some(category) = DecisionCategory::from_tag(parts[4]) else {
                 continue;
             };
+            let faction_id = roster.get(player_id).copied().unwrap_or(player_id);
             let message = parts[5..].join("\t");
             entries.push(AiDecisionEntry {
                 cycle,
                 time_in_sim,
                 player_id,
-                player_name: faction_short_name(player_id).to_string(),
-                player_color: player_palette(player_id),
+                player_name: faction_short_name(faction_id).to_string(),
+                player_color: player_palette(faction_id),
                 category,
                 message,
             });
@@ -238,6 +259,7 @@ pub async fn run_log_window(ipc_path: String) {
     let mut last_pos = 0u64;
     let mut partial = String::new();
     let mut meta = (0u64, 0usize, 4usize);
+    let mut roster: Vec<usize> = (0..4).collect();
     let mut cleared_count = 0usize;
     let mut scroll = 0usize;
     let mut auto_scroll = true;
@@ -262,6 +284,7 @@ pub async fn run_log_window(ipc_path: String) {
                 &mut partial,
                 &mut entries,
                 &mut meta,
+                &mut roster,
                 &mut cleared_count,
             );
         }
@@ -363,8 +386,9 @@ pub async fn run_log_window(ipc_path: String) {
         let (mx, my) = mouse_position();
         for pid in 0..meta.2.min(8) {
             let active = faction_filter == Some(pid);
-            let col = player_palette(pid);
-            let sname = faction_short_name(pid);
+            let faction_id = roster.get(pid).copied().unwrap_or(pid);
+            let col = player_palette(faction_id);
+            let sname = faction_short_name(faction_id);
             let bw = 68.0;
             if cx + bw > w - 10.0 {
                 break;

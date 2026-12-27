@@ -17,6 +17,7 @@ pub const DOOR_HP: f32 = 200.0;
 pub const TURRET_HP: f32 = 180.0;
 pub const REACTOR_HP: f32 = 220.0;
 pub const HOUSE_HP: f32 = 150.0;
+pub const HOUSE_INCOME_PER_SEC: f32 = 1.5;
 pub const REACTOR_POWER: usize = 2;
 pub const TURRET_POWER_COST: usize = 1;
 pub const TURRET_RANGE: f32 = 5.2;
@@ -79,6 +80,7 @@ pub enum WorkerState {
 pub enum PlaneMission {
     Assault,
     Mining,
+    Pickup,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -325,8 +327,180 @@ impl PartialOrd for AStarNode {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FactionProfile {
+    pub name: &'static str,
+    pub short_name: &'static str,
+    pub archetype: &'static str,
+    pub color: Color,
+    pub personality: AiPersonality,
+    pub target_workers: usize,
+    pub target_planes: usize,
+    pub target_turrets: usize,
+    pub max_walls: usize,
+    pub door_wall_ratio: usize,
+    pub bonus_threshold_extra: f32,
+    pub fort_early_soldiers: usize,
+    pub prefer_mining_shuttle: bool,
+    pub wall_enemy_bias: f32,
+    pub turret_dist_target: f32,
+    pub wave_freq: f32,
+}
+
+pub fn faction_profile(idx: usize) -> FactionProfile {
+    let i = idx % 8;
+    match i {
+        0 => FactionProfile {
+            name: "Crimson AI",
+            short_name: "Crimson",
+            archetype: "Warlord",
+            color: Color::from_rgba(235, 77, 75, 255),
+            personality: AiPersonality::Aggressive,
+            target_workers: 4,
+            target_planes: 2,
+            target_turrets: 3,
+            max_walls: 12,
+            door_wall_ratio: 4,
+            bonus_threshold_extra: 60.0,
+            fort_early_soldiers: 3,
+            prefer_mining_shuttle: false,
+            wall_enemy_bias: 3.4,
+            turret_dist_target: 3.6,
+            wave_freq: 3.0,
+        },
+        1 => FactionProfile {
+            name: "Cobalt AI",
+            short_name: "Cobalt",
+            archetype: "Architect",
+            color: Color::from_rgba(52, 152, 219, 255),
+            personality: AiPersonality::Balanced,
+            target_workers: 5,
+            target_planes: 2,
+            target_turrets: 4,
+            max_walls: 24,
+            door_wall_ratio: 4,
+            bonus_threshold_extra: 35.0,
+            fort_early_soldiers: 1,
+            prefer_mining_shuttle: false,
+            wall_enemy_bias: 1.8,
+            turret_dist_target: 3.0,
+            wave_freq: 4.0,
+        },
+        2 => FactionProfile {
+            name: "Emerald AI",
+            short_name: "Emerald",
+            archetype: "Harvester",
+            color: Color::from_rgba(46, 204, 113, 255),
+            personality: AiPersonality::Economic,
+            target_workers: 8,
+            target_planes: 2,
+            target_turrets: 2,
+            max_walls: 10,
+            door_wall_ratio: 3,
+            bonus_threshold_extra: 15.0,
+            fort_early_soldiers: 2,
+            prefer_mining_shuttle: true,
+            wall_enemy_bias: 1.2,
+            turret_dist_target: 2.8,
+            wave_freq: 2.0,
+        },
+        3 => FactionProfile {
+            name: "Solar AI",
+            short_name: "Solar",
+            archetype: "Inquisitor",
+            color: Color::from_rgba(241, 196, 15, 255),
+            personality: AiPersonality::TributeHunter,
+            target_workers: 6,
+            target_planes: 1,
+            target_turrets: 2,
+            max_walls: 14,
+            door_wall_ratio: 4,
+            bonus_threshold_extra: 0.0,
+            fort_early_soldiers: 2,
+            prefer_mining_shuttle: true,
+            wall_enemy_bias: 1.5,
+            turret_dist_target: 2.7,
+            wave_freq: 5.0,
+        },
+        4 => FactionProfile {
+            name: "Amethyst AI",
+            short_name: "Amethyst",
+            archetype: "Skywright",
+            color: Color::from_rgba(155, 89, 182, 255),
+            personality: AiPersonality::Aggressive,
+            target_workers: 5,
+            target_planes: 3,
+            target_turrets: 2,
+            max_walls: 10,
+            door_wall_ratio: 3,
+            bonus_threshold_extra: 30.0,
+            fort_early_soldiers: 2,
+            prefer_mining_shuttle: true,
+            wall_enemy_bias: 2.2,
+            turret_dist_target: 3.1,
+            wave_freq: 3.0,
+        },
+        5 => FactionProfile {
+            name: "Ember AI",
+            short_name: "Ember",
+            archetype: "Pyromancer",
+            color: Color::from_rgba(230, 126, 34, 255),
+            personality: AiPersonality::Aggressive,
+            target_workers: 4,
+            target_planes: 2,
+            target_turrets: 3,
+            max_walls: 8,
+            door_wall_ratio: 3,
+            bonus_threshold_extra: 55.0,
+            fort_early_soldiers: 4,
+            prefer_mining_shuttle: false,
+            wall_enemy_bias: 4.0,
+            turret_dist_target: 3.9,
+            wave_freq: 2.0,
+        },
+        6 => FactionProfile {
+            name: "Teal AI",
+            short_name: "Teal",
+            archetype: "Sentinel",
+            color: Color::from_rgba(26, 188, 156, 255),
+            personality: AiPersonality::Economic,
+            target_workers: 6,
+            target_planes: 1,
+            target_turrets: 4,
+            max_walls: 26,
+            door_wall_ratio: 5,
+            bonus_threshold_extra: 25.0,
+            fort_early_soldiers: 1,
+            prefer_mining_shuttle: true,
+            wall_enemy_bias: 0.8,
+            turret_dist_target: 2.6,
+            wave_freq: 4.0,
+        },
+        _ => FactionProfile {
+            name: "Nova AI",
+            short_name: "Nova",
+            archetype: "Vanguard",
+            color: Color::from_rgba(253, 121, 168, 255),
+            personality: AiPersonality::Balanced,
+            target_workers: 6,
+            target_planes: 2,
+            target_turrets: 3,
+            max_walls: 16,
+            door_wall_ratio: 4,
+            bonus_threshold_extra: 10.0,
+            fort_early_soldiers: 2,
+            prefer_mining_shuttle: false,
+            wall_enemy_bias: 2.6,
+            turret_dist_target: 3.3,
+            wave_freq: 3.0,
+        },
+    }
+}
+
 pub struct Player {
     pub id: usize,
+    pub faction_id: usize,
+    pub profile: FactionProfile,
     pub name: String,
     pub color: Color,
     pub personality: AiPersonality,
@@ -353,6 +527,13 @@ pub struct Player {
     pub speed_mult: f32,
     pub power_produced: usize,
     pub power_used: usize,
+    pub house_income_rate: f32,
+}
+
+impl Player {
+    pub fn short_name(&self) -> &'static str {
+        self.profile.short_name
+    }
 }
 
 pub struct Unit {
@@ -428,47 +609,18 @@ pub enum SimAction {
 pub struct GameConfig {
     pub seed_input: String,
     pub map_size: usize,
-    pub num_players: usize,
+    pub selected_factions: Vec<usize>,
 }
 
 pub fn player_palette(idx: usize) -> Color {
-    let colors = [
-        Color::from_rgba(235, 77, 75, 255),
-        Color::from_rgba(52, 152, 219, 255),
-        Color::from_rgba(46, 204, 113, 255),
-        Color::from_rgba(241, 196, 15, 255),
-        Color::from_rgba(155, 89, 182, 255),
-        Color::from_rgba(230, 126, 34, 255),
-        Color::from_rgba(26, 188, 156, 255),
-        Color::from_rgba(253, 121, 168, 255),
-    ];
-    colors[idx % colors.len()]
+    faction_profile(idx).color
 }
 
+#[allow(dead_code)]
 pub fn faction_name(idx: usize) -> &'static str {
-    let names = [
-        "Crimson AI",
-        "Cobalt AI",
-        "Emerald AI",
-        "Solar AI",
-        "Amethyst AI",
-        "Ember AI",
-        "Teal AI",
-        "Nova AI",
-    ];
-    names[idx % names.len()]
+    faction_profile(idx).name
 }
 
 pub fn faction_short_name(idx: usize) -> &'static str {
-    let names = [
-        "Crimson",
-        "Cobalt",
-        "Emerald",
-        "Solar",
-        "Amethyst",
-        "Ember",
-        "Teal",
-        "Nova",
-    ];
-    names[idx % names.len()]
+    faction_profile(idx).short_name
 }
