@@ -21,7 +21,7 @@ Any faction that fails to accumulate the required amount of resources is automat
 - **Aegis Armor (`ARM`)** — boosts the health of the base and all units (includes partial healing). 
 - **Plasma Rifles (`PLS`)** — increases the damage and firing range of soldiers. 
 - **Ion Thrusters (`THR`)** — increases the movement speed of ground and air units. 
-- **Orbital Drop (`DRP`)** — instantly deploys reinforcements (2 soldiers and 1 worker). 
+- **Orbital Drop (`DRP`)** — instantly deploys reinforcements (2 soldiers and 1 worker with `+15%` bonus HP). 
 - **Terra-Enricher (`TER`)** — restores resources to their maximum level around the base.
 
 ## Units
@@ -34,8 +34,9 @@ Any faction that fails to accumulate the required amount of resources is automat
 
 ### Aircraft Logic
 - **Assault** — picks up soldiers from its own base, flies over cliffs, and deploys them near the nearest enemy base.
-- **Mining** — picks up workers and transports them to distant, resource-rich deposits. - **On-board Indicators** — three cargo slots are displayed beneath the aircraft (a green dot represents a worker, a white dot represents a soldier, and an empty circle indicates an available slot).
-- **Upon Being Shot Down** — passengers perform an emergency ejection to the nearest traversable tile, sustaining a loss of HP (if only impassable terrain, such as cliffs, is nearby, the unit is lost).
+- **Mining** — picks up workers and transports them to distant, resource-rich deposits. Each active Mining plane reserves its target area so multiple planes do not haul workers to the same spot. - **On-board Indicators** — three cargo slots are displayed beneath the aircraft (a green dot represents a worker, a white dot represents a soldier, and an empty circle indicates an available slot).
+- **Low HP Retreat & Repair** — when HP drops below `30%`, the plane drops its cargo and retreats to base for repair (`8s` minimum cooldown, repairing up to `>= 75%` HP) before accepting new passengers or missions.
+- **Upon Being Shot Down** — passengers perform an emergency ejection to the nearest traversable tile, sustaining a loss of HP (if only impassable terrain, such as cliffs, is nearby, the unit is lost), and the faction waits `18s` before rebuilding a plane.
 
 ## AI Personalities
 

@@ -17,6 +17,7 @@ pub struct GameState {
     pub event_copy_timer: f32,
     pub log_window: LogWindowHandle,
     pub sim_time: f32,
+    pub sim_accumulator: f32,
     pub cycle_number: u32,
     pub cycle_timer: f32,
     pub cycle_duration: f32,
@@ -34,6 +35,15 @@ pub struct GameState {
 
 impl GameState {
     pub fn new(seed: u64, map_size: usize, num_players: usize) -> Self {
+        Self::new_with_log_window(seed, map_size, num_players, LogWindowHandle::new())
+    }
+
+    fn new_with_log_window(
+        seed: u64,
+        map_size: usize,
+        num_players: usize,
+        mut log_window: LogWindowHandle,
+    ) -> Self {
         let mut rng = SeededRng::new(seed);
         let mut grid = Grid::new(map_size, map_size, seed);
 
@@ -120,6 +130,7 @@ impl GameState {
                 base_tile,
                 base_hp: 500.0,
                 base_max_hp: 500.0,
+                base_damage_timer: 0.0,
                 resources: 35.0,
                 total_mined: 0.0,
                 total_tribute_sent: 0.0,
@@ -148,7 +159,6 @@ impl GameState {
         }
 
         let (initial_quota, quota_step) = quota_for_map(map_size);
-        let mut log_window = LogWindowHandle::new();
         log_window.reset(seed, map_size, num_players);
 
         let mut state = Self {
@@ -162,6 +172,7 @@ impl GameState {
             event_copy_timer: 0.0,
             log_window,
             sim_time: 0.0,
+            sim_accumulator: 0.0,
             cycle_number: 1,
             cycle_timer: BASE_CYCLE_DURATION,
             cycle_duration: BASE_CYCLE_DURATION,
@@ -214,6 +225,8 @@ impl GameState {
             carrying: 0.0,
             worker_state: WorkerState::Seeking,
             plane_state: PlaneState::Idle,
+            plane_retreating: false,
+            plane_repair_timer: 0.0,
             cargo: Vec::new(),
             path: Vec::new(),
             repath_timer: 0.0,
@@ -298,6 +311,14 @@ impl GameState {
         self.log_window.append(&entry);
     }
 
+    pub fn restart(&mut self) {
+        let seed = self.seed;
+        let map_size = self.grid.width;
+        let num_players = self.players.len();
+        let log_window = std::mem::replace(&mut self.log_window, LogWindowHandle::detached());
+        *self = Self::new_with_log_window(seed, map_size, num_players, log_window);
+    }
+
     pub fn update(&mut self, real_dt: f32) {
         self.event_copy_timer = (self.event_copy_timer - real_dt).max(0.0);
         self.handle_camera_input(real_dt);
@@ -307,15 +328,20 @@ impl GameState {
             return;
         }
 
-        let total_dt = real_dt * self.sim_speed;
-        let steps = (total_dt / 0.033).ceil().max(1.0) as usize;
-        let step_dt = total_dt / steps as f32;
-
-        for _ in 0..steps {
+        self.sim_accumulator += real_dt * self.sim_speed;
+        let max_steps = 24usize;
+        let mut steps = 0usize;
+        while self.sim_accumulator >= FIXED_SIM_DT && steps < max_steps {
             if self.winner.is_some() {
+                self.sim_accumulator = 0.0;
                 break;
             }
-            self.step_simulation(step_dt);
+            self.step_simulation(FIXED_SIM_DT);
+            self.sim_accumulator -= FIXED_SIM_DT;
+            steps += 1;
+        }
+        if steps >= max_steps {
+            self.sim_accumulator = self.sim_accumulator.min(FIXED_SIM_DT);
         }
     }
 
@@ -336,7 +362,7 @@ impl GameState {
         if is_key_pressed(KeyCode::R) {
             self.reset_camera();
         }
-        if is_key_pressed(KeyCode::Space) {
+        if is_key_pressed(KeyCode::Space) && self.winner.is_none() {
             self.paused = !self.paused;
         }
         if is_key_pressed(KeyCode::L) {
@@ -521,6 +547,9 @@ impl GameState {
                     if self.players[player_idx].alive {
                         self.players[player_idx].base_hp =
                             (self.players[player_idx].base_hp - dmg).max(0.0);
+                        if dmg > 0.0 {
+                            self.players[player_idx].base_damage_timer = 4.0;
+                        }
                         let hp = self.players[player_idx].base_hp;
                         let max_hp = self.players[player_idx].base_max_hp;
                         let pct = ((hp / max_hp) * 100.0).ceil() as u8;
@@ -576,6 +605,7 @@ impl GameState {
                         && self.units[plane_idx].alive
                         && self.units[passenger_idx].alive
                         && self.units[plane_idx].kind == UnitKind::Plane
+                        && !self.units[plane_idx].plane_retreating
                         && self.units[plane_idx].cargo.len() < PLANE_CAPACITY
                     {
                         let p_kind = self.units[passenger_idx].kind;
@@ -630,6 +660,7 @@ impl GameState {
                         let cargo = std::mem::take(&mut self.units[plane_idx].cargo);
                         let mut dropped_w = 0usize;
                         let mut dropped_s = 0usize;
+                        let mut lost = 0usize;
                         let drop_x = self.units[plane_idx].x;
                         let drop_y = self.units[plane_idx].y;
 
@@ -662,9 +693,15 @@ impl GameState {
                                     dropped_s += 1;
                                 }
                                 self.units.push(u);
+                            } else {
+                                lost += 1;
                             }
                         }
 
+                        let mission_label = match mission {
+                            PlaneMission::Assault => "Assault drop",
+                            PlaneMission::Mining => "Mining drop",
+                        };
                         if dropped_w + dropped_s > 0 {
                             self.effects.push(VisualEffect::Ring {
                                 x: tx,
@@ -674,16 +711,25 @@ impl GameState {
                                 ttl: 0.45,
                                 max_ttl: 0.45,
                             });
-                            let mission_label = match mission {
-                                PlaneMission::Assault => "Assault drop",
-                                PlaneMission::Mining => "Mining drop",
+                            let msg = if lost > 0 {
+                                format!(
+                                    "{} at ({:.0},{:.0}): {}W {}S, {} lost (no passable tile)",
+                                    mission_label, tx, ty, dropped_w, dropped_s, lost
+                                )
+                            } else {
+                                format!(
+                                    "{} at ({:.0},{:.0}): {}W {}S",
+                                    mission_label, tx, ty, dropped_w, dropped_s
+                                )
                             };
+                            self.push_decision(owner, DecisionCategory::Transport, msg);
+                        } else if lost > 0 {
                             self.push_decision(
                                 owner,
                                 DecisionCategory::Transport,
                                 format!(
-                                    "{} at ({:.0},{:.0}): {}W {}S",
-                                    mission_label, tx, ty, dropped_w, dropped_s
+                                    "{} failed at ({:.0},{:.0}): all {} lost (no passable tile)",
+                                    mission_label, tx, ty, lost
                                 ),
                             );
                         }
@@ -722,6 +768,8 @@ impl GameState {
                 (self.players[p_idx].emergency_worker_cooldown - dt).max(0.0);
             self.players[p_idx].plane_rebuild_cooldown =
                 (self.players[p_idx].plane_rebuild_cooldown - dt).max(0.0);
+            self.players[p_idx].base_damage_timer =
+                (self.players[p_idx].base_damage_timer - dt).max(0.0);
 
             if urgent_tribute && self.players[p_idx].urgent_logged_cycle != cycle {
                 self.players[p_idx].urgent_logged_cycle = cycle;
@@ -750,13 +798,30 @@ impl GameState {
             let base_x = bx as f32 + 0.5;
             let base_y = by as f32 + 0.5;
 
-            let enemy_near_base = self.units.iter().any(|u| {
-                u.alive
-                    && u.owner != p_idx
-                    && u.kind == UnitKind::Soldier
-                    && self.players[u.owner].alive
-                    && ((u.x - base_x).powi(2) + (u.y - base_y).powi(2)).sqrt() < 7.5
-            });
+            let mut enemies_in_10 = 0usize;
+            let mut defenders_in_10 = 0usize;
+            let mut enemy_near_base = false;
+            for u in &self.units {
+                if !u.alive || u.kind != UnitKind::Soldier {
+                    continue;
+                }
+                let d = ((u.x - base_x).powi(2) + (u.y - base_y).powi(2)).sqrt();
+                if u.owner == p_idx {
+                    if d < 10.0 {
+                        defenders_in_10 += 1;
+                    }
+                } else if self.players[u.owner].alive {
+                    if d < 10.0 {
+                        enemies_in_10 += 1;
+                    }
+                    if d < 7.5 {
+                        enemy_near_base = true;
+                    }
+                }
+            }
+            let base_losing_hp = self.players[p_idx].base_damage_timer > 0.0;
+            let outnumbered_in_10 = enemies_in_10 > 0 && enemies_in_10 > defenders_in_10;
+            let critical_threat = base_losing_hp || outnumbered_in_10;
 
             let min_econ_workers = 3usize;
             let can_build_soldiers = self.cycle_number >= 2;
@@ -806,11 +871,23 @@ impl GameState {
 
             let mut spawn_choice: Option<(UnitKind, f32, String)> = None;
 
-            if can_build_soldiers && enemy_near_base && soldiers == 0 && res >= SOLDIER_COST {
+            if can_build_soldiers
+                && critical_threat
+                && res >= SOLDIER_COST
+                && (soldiers == 0 || (spendable < SOLDIER_COST && soldiers < 18))
+            {
+                let cause = if base_losing_hp {
+                    format!("base losing HP, res={:.0}", res)
+                } else {
+                    format!(
+                        "outnumbered {}v{} <10t, res={:.0}",
+                        enemies_in_10, defenders_in_10, res
+                    )
+                };
                 spawn_choice = Some((
                     UnitKind::Soldier,
                     SOLDIER_COST,
-                    format!("Emergency Defender (enemy at base, res={:.0})", res),
+                    format!("Emergency Defender ({})", cause),
                 ));
             } else if workers == 0
                 && res >= WORKER_COST
@@ -829,7 +906,7 @@ impl GameState {
             } else if workers < min_econ_workers
                 && res >= WORKER_COST
                 && (self.cycle_timer >= 8.0 || workers < 2)
-                && !(can_build_soldiers && enemy_near_base && soldiers == 0)
+                && !(can_build_soldiers && critical_threat && soldiers == 0)
             {
                 spawn_choice = Some((
                     UnitKind::Worker,
@@ -995,10 +1072,16 @@ impl GameState {
         best_free.or(best_any)
     }
 
-    fn find_distant_rich_tile(&self, bx: f32, by: f32) -> Option<(usize, usize)> {
+    fn find_distant_rich_tile(
+        &self,
+        bx: f32,
+        by: f32,
+        reserved: &[(f32, f32)],
+    ) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         let mut best_score = f32::NEG_INFINITY;
         let min_edge = 2usize;
+        let reserve_r_sq = PLANE_RESERVE_RADIUS * PLANE_RESERVE_RADIUS;
 
         for y in min_edge..self.grid.height.saturating_sub(min_edge) {
             for x in min_edge..self.grid.width.saturating_sub(min_edge) {
@@ -1010,10 +1093,18 @@ impl GameState {
                 if res < 65.0 {
                     continue;
                 }
-                let dx = (x as f32 + 0.5) - bx;
-                let dy = (y as f32 + 0.5) - by;
+                let tx = x as f32 + 0.5;
+                let ty = y as f32 + 0.5;
+                let dx = tx - bx;
+                let dy = ty - by;
                 let dist = (dx * dx + dy * dy).sqrt();
                 if dist < 10.0 {
+                    continue;
+                }
+                if reserved
+                    .iter()
+                    .any(|&(rx, ry)| (tx - rx).powi(2) + (ty - ry).powi(2) < reserve_r_sq)
+                {
                     continue;
                 }
                 let score = res * 0.6 - dist * 1.4;
@@ -1109,26 +1200,32 @@ impl GameState {
 
         match self.units[i].worker_state {
             WorkerState::Seeking => {
-                if let Some(target) = self.find_best_resource_tile(owner, i, wx, wy) {
-                    if let Some(path) = self.grid.find_path(cur_tile, target) {
-                        let res = self.grid.resources[self.grid.idx(target.0, target.1)];
-                        self.units[i].path = path;
-                        self.units[i].worker_state = WorkerState::Mining(target.0, target.1);
-                        if self.units[i].decision_cooldown <= 0.0 {
-                            self.units[i].decision_cooldown = 8.0;
-                            actions.push(SimAction::LogDecision {
-                                player_idx: owner,
-                                category: DecisionCategory::Mining,
-                                message: format!(
-                                    "Worker -> tile ({},{}) res={:.0}",
-                                    target.0, target.1, res
-                                ),
-                            });
+                if self.units[i].repath_timer <= 0.0 {
+                    if let Some(target) = self.find_best_resource_tile(owner, i, wx, wy) {
+                        if let Some(path) = self.grid.find_path(cur_tile, target) {
+                            let res = self.grid.resources[self.grid.idx(target.0, target.1)];
+                            self.units[i].path = path;
+                            self.units[i].worker_state = WorkerState::Mining(target.0, target.1);
+                            if self.units[i].decision_cooldown <= 0.0 {
+                                self.units[i].decision_cooldown = 8.0;
+                                actions.push(SimAction::LogDecision {
+                                    player_idx: owner,
+                                    category: DecisionCategory::Mining,
+                                    message: format!(
+                                        "Worker -> tile ({},{}) res={:.0}",
+                                        target.0, target.1, res
+                                    ),
+                                });
+                            }
+                        } else {
+                            self.units[i].repath_timer = 0.7;
                         }
+                    } else if self.units[i].carrying > 0.5 {
+                        self.units[i].worker_state = WorkerState::Returning;
+                        self.units[i].path.clear();
+                    } else {
+                        self.units[i].repath_timer = 0.7;
                     }
-                } else if self.units[i].carrying > 0.5 {
-                    self.units[i].worker_state = WorkerState::Returning;
-                    self.units[i].path.clear();
                 }
             }
             WorkerState::Mining(tx, ty) => {
@@ -1273,9 +1370,7 @@ impl GameState {
             let target_kind = self.units[target_u].kind;
             let dist = ((tx - ux).powi(2) + (ty - uy).powi(2)).sqrt();
 
-            if (self.units[i].last_target_tag != tag || self.units[i].decision_cooldown <= 0.0)
-                && self.units[i].decision_cooldown <= 0.0
-            {
+            if self.units[i].decision_cooldown <= 0.0 {
                 self.units[i].last_target_tag = tag;
                 self.units[i].decision_cooldown = 7.0;
                 let tname = match target_kind {
@@ -1302,8 +1397,10 @@ impl GameState {
             } else {
                 attack_range
             };
+            let has_los =
+                target_kind == UnitKind::Plane || self.grid.has_line_of_sight(ux, uy, tx, ty);
 
-            if dist <= effective_range {
+            if dist <= effective_range && has_los {
                 if self.units[i].attack_cooldown <= 0.0 {
                     self.units[i].attack_cooldown = 0.72;
                     actions.push(SimAction::DamageUnit {
@@ -1327,11 +1424,16 @@ impl GameState {
             }
         } else if let Some((target_p, dist)) = best_base {
             let (bx, by) = self.players[target_p].base_tile;
-            let own_workers = self
+            let own_workers: usize = self
                 .units
                 .iter()
-                .filter(|u| u.alive && u.owner == owner && u.kind == UnitKind::Worker)
-                .count();
+                .filter(|u| u.alive && u.owner == owner)
+                .map(|u| match u.kind {
+                    UnitKind::Worker => 1,
+                    UnitKind::Plane => u.cargo.iter().filter(|c| c.kind == UnitKind::Worker).count(),
+                    UnitKind::Soldier => 0,
+                })
+                .sum();
             let hold_for_econ = self.sim_time < 12.0 || own_workers < 2;
 
             if hold_for_econ {
@@ -1342,7 +1444,10 @@ impl GameState {
                     move_goal = Some(own_base);
                 }
             } else {
-                if dist <= attack_range + 0.45 {
+                let bfx = bx as f32 + 0.5;
+                let bfy = by as f32 + 0.5;
+                let has_los = self.grid.has_line_of_sight(ux, uy, bfx, bfy);
+                if dist <= attack_range + 0.45 && has_los {
                     if self.units[i].decision_cooldown <= 0.0 {
                         self.units[i].decision_cooldown = 6.5;
                         actions.push(SimAction::LogDecision {
@@ -1418,9 +1523,83 @@ impl GameState {
         let base_y = own_base.1 as f32 + 0.5;
         let speed = 6.2 * self.players[owner].speed_mult;
         self.units[i].decision_cooldown = (self.units[i].decision_cooldown - dt).max(0.0);
+        let dist_home = ((ux - base_x).powi(2) + (uy - base_y).powi(2)).sqrt();
+
+        if self.units[i].hp < self.units[i].max_hp * PLANE_LOW_HP_RATIO
+            && !self.units[i].plane_retreating
+        {
+            self.units[i].plane_retreating = true;
+            self.units[i].plane_repair_timer = PLANE_REPAIR_DURATION;
+            if !self.units[i].cargo.is_empty() {
+                let mission = match self.units[i].plane_state {
+                    PlaneState::Loading { mission, .. }
+                    | PlaneState::InTransit { mission, .. } => mission,
+                    _ => PlaneMission::Assault,
+                };
+                let (drop_x, drop_y) = if dist_home <= 2.5 {
+                    (base_x, base_y)
+                } else {
+                    (ux, uy)
+                };
+                actions.push(SimAction::UnloadPlane {
+                    plane_idx: i,
+                    tx: drop_x,
+                    ty: drop_y,
+                    mission,
+                });
+                actions.push(SimAction::LogDecision {
+                    player_idx: owner,
+                    category: DecisionCategory::Transport,
+                    message: format!(
+                        "Plane low HP, emergency drop & retreat/repair ({:.0}s)",
+                        PLANE_REPAIR_DURATION
+                    ),
+                });
+            } else {
+                actions.push(SimAction::LogDecision {
+                    player_idx: owner,
+                    category: DecisionCategory::Transport,
+                    message: format!(
+                        "Plane low HP, retreating for repair ({:.0}s)",
+                        PLANE_REPAIR_DURATION
+                    ),
+                });
+            }
+            self.units[i].plane_state = if dist_home <= 2.2 {
+                PlaneState::Idle
+            } else {
+                PlaneState::Returning
+            };
+        }
+
+        if self.units[i].plane_retreating {
+            self.units[i].plane_repair_timer = (self.units[i].plane_repair_timer - dt).max(0.0);
+            if dist_home <= 2.5 {
+                let max_hp = self.units[i].max_hp;
+                self.units[i].hp = (self.units[i].hp + max_hp * PLANE_REPAIR_RATE * dt).min(max_hp);
+                if self.units[i].hp >= max_hp * PLANE_SAFE_HP_RATIO
+                    && self.units[i].plane_repair_timer <= 0.0
+                {
+                    self.units[i].plane_retreating = false;
+                    let pct = (self.units[i].hp / max_hp) * 100.0;
+                    actions.push(SimAction::LogDecision {
+                        player_idx: owner,
+                        category: DecisionCategory::Transport,
+                        message: format!("Plane repaired (HP {:.0}%), ready for missions", pct),
+                    });
+                }
+            }
+        }
 
         match self.units[i].plane_state {
             PlaneState::Idle => {
+                if self.units[i].plane_retreating {
+                    if dist_home > 2.2 {
+                        self.units[i].plane_state = PlaneState::Returning;
+                    }
+                    return;
+                }
+
                 let mut near_soldiers = 0usize;
                 let mut near_workers = 0usize;
                 let mut total_workers = 0usize;
@@ -1490,7 +1669,35 @@ impl GameState {
                 }
 
                 if total_workers >= 3 && near_workers >= 2 {
-                    if let Some((rx, ry)) = self.find_distant_rich_tile(base_x, base_y) {
+                    let reserved: Vec<(f32, f32)> = self
+                        .units
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, other)| {
+                            if j == i
+                                || !other.alive
+                                || other.owner != owner
+                                || other.kind != UnitKind::Plane
+                            {
+                                return None;
+                            }
+                            match other.plane_state {
+                                PlaneState::Loading {
+                                    mission: PlaneMission::Mining,
+                                    target_x,
+                                    target_y,
+                                    ..
+                                }
+                                | PlaneState::InTransit {
+                                    mission: PlaneMission::Mining,
+                                    target_x,
+                                    target_y,
+                                } => Some((target_x, target_y)),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    if let Some((rx, ry)) = self.find_distant_rich_tile(base_x, base_y, &reserved) {
                         let drop_x = rx as f32 + 0.5;
                         let drop_y = ry as f32 + 0.5;
                         self.units[i].plane_state = PlaneState::Loading {
@@ -1504,14 +1711,16 @@ impl GameState {
                             actions.push(SimAction::LogDecision {
                                 player_idx: owner,
                                 category: DecisionCategory::Transport,
-                                message: format!("Plane queued Mining shuttle -> ({},{})", rx, ry),
+                                message: format!(
+                                    "Plane queued Mining shuttle -> ({},{}) [reserved]",
+                                    rx, ry
+                                ),
                             });
                         }
                         return;
                     }
                 }
 
-                let dist_home = ((ux - base_x).powi(2) + (uy - base_y).powi(2)).sqrt();
                 if dist_home > 2.5 {
                     self.units[i].plane_state = PlaneState::Returning;
                 }
@@ -1645,23 +1854,6 @@ impl GameState {
                 target_x,
                 target_y,
             } => {
-                if self.units[i].hp < self.units[i].max_hp * 0.30 {
-                    if !self.units[i].cargo.is_empty() {
-                        actions.push(SimAction::UnloadPlane {
-                            plane_idx: i,
-                            tx: ux,
-                            ty: uy,
-                            mission,
-                        });
-                        actions.push(SimAction::LogDecision {
-                            player_idx: owner,
-                            category: DecisionCategory::Transport,
-                            message: "Plane low HP, emergency drop & retreat".to_string(),
-                        });
-                    }
-                    self.units[i].plane_state = PlaneState::Returning;
-                    return;
-                }
                 let dist = self.fly_towards(i, target_x, target_y, speed, dt);
                 if dist < 1.0 {
                     actions.push(SimAction::UnloadPlane {
@@ -1792,14 +1984,15 @@ impl GameState {
             }
             RewardKind::AegisArmor => {
                 self.players[p_idx].hp_mult *= 1.4;
-                self.players[p_idx].base_max_hp *= 1.4;
-                self.players[p_idx].base_hp =
-                    (self.players[p_idx].base_hp + self.players[p_idx].base_max_hp * 0.4)
-                        .min(self.players[p_idx].base_max_hp);
+                let old_base_max = self.players[p_idx].base_max_hp;
+                self.players[p_idx].base_max_hp = old_base_max * 1.4;
+                self.players[p_idx].base_hp = (self.players[p_idx].base_hp + old_base_max * 0.4)
+                    .min(self.players[p_idx].base_max_hp);
                 for u in &mut self.units {
                     if u.alive && u.owner == p_idx {
-                        u.max_hp *= 1.4;
-                        u.hp = (u.hp + u.max_hp * 0.4).min(u.max_hp);
+                        let old_max = u.max_hp;
+                        u.max_hp = old_max * 1.4;
+                        u.hp = (u.hp + old_max * 0.4).min(u.max_hp);
                     }
                 }
             }
@@ -1918,5 +2111,184 @@ impl GameState {
                 Color::from_rgba(255, 120, 120, 255),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(map_size: usize, num_players: usize) -> GameState {
+        let mut grid = Grid {
+            width: map_size,
+            height: map_size,
+            resources: vec![MAX_TILE_RESOURCE; map_size * map_size],
+            rocks: vec![false; map_size * map_size],
+        };
+        let _ = &mut grid;
+        let mut players = Vec::new();
+        for i in 0..num_players {
+            let base_tile = if i == 0 { (4, 4) } else { (map_size - 5, map_size - 5) };
+            players.push(Player {
+                id: i,
+                name: faction_name(i).to_string(),
+                color: player_palette(i),
+                personality: AiPersonality::Balanced,
+                alive: true,
+                eliminated_reason: String::new(),
+                base_tile,
+                base_hp: 500.0,
+                base_max_hp: 500.0,
+                base_damage_timer: 0.0,
+                resources: 150.0,
+                total_mined: 0.0,
+                total_tribute_sent: 0.0,
+                build_cooldown: 0.0,
+                emergency_worker_cooldown: 0.0,
+                plane_rebuild_cooldown: 0.0,
+                urgent_logged_cycle: 0,
+                last_base_hp_alert: 100,
+                rewards: Vec::new(),
+                mining_mult: 1.0,
+                carry_mult: 1.0,
+                hp_mult: 1.0,
+                dmg_mult: 1.0,
+                speed_mult: 1.0,
+            });
+        }
+        let (q, step) = quota_for_map(map_size);
+        GameState {
+            seed: 1,
+            rng: SeededRng::new(1),
+            grid,
+            players,
+            units: Vec::new(),
+            effects: Vec::new(),
+            logs: VecDeque::new(),
+            event_copy_timer: 0.0,
+            log_window: LogWindowHandle::detached(),
+            sim_time: 20.0,
+            sim_accumulator: 0.0,
+            cycle_number: 2,
+            cycle_timer: 5.0, // urgent_tribute = true
+            cycle_duration: BASE_CYCLE_DURATION,
+            cycle_quota: q,
+            cycle_quota_step: step,
+            sim_speed: 1.0,
+            paused: false,
+            winner: None,
+            cam_x: 0.0,
+            cam_y: 0.0,
+            tile_px: 16.0,
+            dragging: false,
+            last_mouse: (0.0, 0.0),
+        }
+    }
+
+    #[test]
+    fn truncate_chars_handles_cyrillic() {
+        let s = "Привет, мир! Это длинная строка";
+        let t = truncate_chars(s, 10);
+        assert_eq!(t.chars().count(), 10);
+        assert!(t.ends_with("..."));
+    }
+
+    #[test]
+    fn plane_low_hp_blocks_boarding_until_repaired_and_timer_expires() {
+        let mut st = test_state(28, 2);
+        let (bx, by) = st.players[0].base_tile;
+        let mut plane = GameState::make_unit(0, UnitKind::Plane, bx as f32 + 0.5, by as f32 + 0.5, 1.0);
+        plane.hp = plane.max_hp * 0.2;
+        st.units.push(plane);
+        st.units.push(GameState::make_unit(0, UnitKind::Soldier, bx as f32 + 0.6, by as f32 + 0.6, 1.0));
+        st.units.push(GameState::make_unit(0, UnitKind::Soldier, bx as f32 + 0.7, by as f32 + 0.6, 1.0));
+
+        // First step triggers retreat/repair and must NOT switch to Loading.
+        st.step_simulation(0.1);
+        assert!(st.units[0].plane_retreating);
+        assert!(matches!(st.units[0].plane_state, PlaneState::Idle));
+        assert!(st.units[0].cargo.is_empty());
+
+        // Even after HP climbs above 75% early, flag stays set until repair timer expires.
+        st.units[0].hp = st.units[0].max_hp * 0.9;
+        st.step_simulation(1.0);
+        assert!(st.units[0].plane_retreating);
+        assert!(matches!(st.units[0].plane_state, PlaneState::Idle));
+
+        // Once timer expires and HP >= 75%, retreat flag clears.
+        st.units[0].plane_repair_timer = 0.05;
+        st.step_simulation(0.1);
+        assert!(!st.units[0].plane_retreating);
+    }
+
+    #[test]
+    fn plane_mining_targets_are_reserved() {
+        let mut st = test_state(38, 2);
+        let (bx, by) = st.players[0].base_tile;
+        for _ in 0..2 {
+            st.units.push(GameState::make_unit(0, UnitKind::Plane, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        }
+        for _ in 0..4 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.7, by as f32 + 0.5, 1.0));
+        }
+
+        st.step_simulation(0.05);
+        let t0 = match st.units[0].plane_state {
+            PlaneState::Loading { mission: PlaneMission::Mining, target_x, target_y, .. } => (target_x, target_y),
+            other => panic!("expected plane 0 mining loading, got {:?}", other),
+        };
+        let t1 = match st.units[1].plane_state {
+            PlaneState::Loading { mission: PlaneMission::Mining, target_x, target_y, .. } => (target_x, target_y),
+            other => panic!("expected plane 1 mining loading, got {:?}", other),
+        };
+        let d = ((t0.0 - t1.0).powi(2) + (t0.1 - t1.1).powi(2)).sqrt();
+        assert!(d >= PLANE_RESERVE_RADIUS, "reserved mining targets too close: d={}", d);
+    }
+
+    #[test]
+    fn emergency_defender_respects_urgent_reserve_unless_critical() {
+        // 1v1 near base, base NOT losing HP, urgent reserve active -> must NOT spend below reserve.
+        let mut st = test_state(28, 2);
+        let (bx, by) = st.players[0].base_tile;
+        st.players[0].resources = 110.0; // below quota=120 / urgent reserve=126
+        for _ in 0..3 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        }
+        st.units.push(GameState::make_unit(0, UnitKind::Soldier, bx as f32 + 1.5, by as f32 + 0.5, 1.0));
+        st.units.push(GameState::make_unit(1, UnitKind::Soldier, bx as f32 + 5.5, by as f32 + 0.5, 1.0));
+
+        st.update_ai_production(0.05);
+        assert_eq!(st.count_units().1[0], 1, "should not buy emergency defender in 1v1");
+
+        // Now outnumbered (2v1 within <10 tiles) -> allowed to spend below Urgent reserve.
+        let extra_enemy_idx = st.units.len();
+        st.units.push(GameState::make_unit(1, UnitKind::Soldier, bx as f32 + 6.5, by as f32 + 0.5, 1.0));
+        st.update_ai_production(0.05);
+        assert_eq!(st.count_units().1[0], 2, "should buy emergency defender when outnumbered");
+
+        // Remove the extra enemy (now 1v2 in our favor), reset cooldown, but base actively losing HP
+        // -> still allowed to spend below Urgent reserve.
+        st.units[extra_enemy_idx].alive = false;
+        st.players[0].build_cooldown = 0.0;
+        st.players[0].base_damage_timer = 3.0;
+        st.update_ai_production(0.05);
+        assert_eq!(st.count_units().1[0], 3, "should buy emergency defender when base loses HP");
+    }
+
+    #[test]
+    fn aegis_armor_heals_40_percent_of_old_max_hp() {
+        let mut st = test_state(28, 2);
+        st.players[0].base_hp = 100.0;
+        st.players[0].base_max_hp = 500.0;
+        st.players[0].rewards = vec![
+            RewardKind::HyperDrills,
+            RewardKind::PlasmaRifles,
+            RewardKind::OrbitalDrop,
+            RewardKind::TerraEnricher,
+            RewardKind::IonThrusters,
+        ];
+        st.grant_unique_reward(0, 60.0);
+        assert!((st.players[0].base_max_hp - 700.0).abs() < 0.01);
+        assert!((st.players[0].base_hp - 300.0).abs() < 0.01);
     }
 }

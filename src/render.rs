@@ -4,7 +4,7 @@ use crate::ui::ui_button;
 use macroquad::prelude::*;
 
 impl GameState {
-    pub fn draw(&mut self) -> bool {
+    pub fn draw(&mut self) -> SidebarAction {
         clear_background(Color::from_rgba(14, 16, 22, 255));
 
         let view_w = screen_width() - SIDEBAR_WIDTH;
@@ -196,13 +196,12 @@ impl GameState {
                 let bw = (tp * 0.95).max(14.0);
                 let ratio = (u.hp / u.max_hp).clamp(0.0, 1.0);
                 draw_rectangle(sx - bw * 0.5, sy - size - 6.0, bw, 3.0, BLACK);
-                draw_rectangle(
-                    sx - bw * 0.5,
-                    sy - size - 6.0,
-                    bw * ratio,
-                    3.0,
-                    Color::from_rgba(110, 210, 255, 255),
-                );
+                let hp_col = if u.plane_retreating {
+                    Color::from_rgba(255, 190, 75, 255)
+                } else {
+                    Color::from_rgba(110, 210, 255, 255)
+                };
+                draw_rectangle(sx - bw * 0.5, sy - size - 6.0, bw * ratio, 3.0, hp_col);
             }
         }
 
@@ -294,10 +293,10 @@ impl GameState {
         self.draw_sidebar()
     }
 
-    fn draw_sidebar(&mut self) -> bool {
+    fn draw_sidebar(&mut self) -> SidebarAction {
         let sx = screen_width() - SIDEBAR_WIDTH;
         let sh = screen_height();
-        let mut go_menu = false;
+        let mut action = SidebarAction::None;
 
         draw_rectangle(sx, 0.0, SIDEBAR_WIDTH, sh, Color::from_rgba(20, 24, 34, 255));
         draw_line(sx, 0.0, sx, sh, 2.0, Color::from_rgba(55, 65, 85, 255));
@@ -362,18 +361,21 @@ impl GameState {
         y += 82.0;
 
         let pause_label = if self.paused { "Resume" } else { "Pause" };
-        if ui_button(px, y, 74.0, 26.0, pause_label, self.paused) {
+        if ui_button(px, y, 60.0, 26.0, pause_label, self.paused) {
             self.paused = !self.paused;
         }
         let speeds = [(1.0, "1x"), (2.0, "2x"), (4.0, "4x"), (8.0, "8x")];
         for (idx, &(spd, lbl)) in speeds.iter().enumerate() {
-            let bx = px + 80.0 + idx as f32 * 40.0;
-            if ui_button(bx, y, 36.0, 26.0, lbl, (self.sim_speed - spd).abs() < 0.1) {
+            let bx = px + 63.0 + idx as f32 * 31.0;
+            if ui_button(bx, y, 28.0, 26.0, lbl, (self.sim_speed - spd).abs() < 0.1) {
                 self.sim_speed = spd;
             }
         }
-        if ui_button(px + 244.0, y, 58.0, 26.0, "Menu", false) {
-            go_menu = true;
+        if ui_button(px + 188.0, y, 60.0, 26.0, "Restart", false) {
+            action = SidebarAction::Restart;
+        }
+        if ui_button(px + 252.0, y, 50.0, 26.0, "Menu", false) {
+            action = SidebarAction::Menu;
         }
         y += 32.0;
 
@@ -451,22 +453,23 @@ impl GameState {
                     Color::from_rgba(195, 205, 220, 255),
                 );
 
+                let stats = format!("M:{:.0} T:{:.0}", p.total_mined, p.total_tribute_sent);
                 if !p.rewards.is_empty() {
                     let tags: Vec<&str> = p.rewards.iter().map(|r| r.short_tag()).collect();
                     draw_text(
-                        &format!("Buffs: {}", tags.join(" ")),
+                        &format!("Buffs: {} | {}", tags.join(" "), stats),
                         px + 11.0,
                         y + 49.0,
-                        13.0,
+                        12.0,
                         GOLD,
                     );
                 } else {
                     draw_text(
-                        "Buffs: None",
+                        &format!("Buffs: None | {}", stats),
                         px + 11.0,
                         y + 49.0,
-                        13.0,
-                        Color::from_rgba(110, 120, 140, 255),
+                        12.0,
+                        Color::from_rgba(120, 132, 152, 255),
                     );
                 }
             } else {
@@ -504,17 +507,13 @@ impl GameState {
                 if y + 14.0 > sh - 8.0 {
                     break;
                 }
-                let clipped = if msg.len() > 42 {
-                    format!("{}...", &msg[..39])
-                } else {
-                    msg.clone()
-                };
+                let clipped = truncate_chars(msg, 42);
                 draw_text(&clipped, px, y + 10.0, 13.0, *col);
                 y += 16.0;
             }
         }
 
-        go_menu
+        action
     }
 }
 

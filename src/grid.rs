@@ -144,6 +144,41 @@ impl Grid {
         }
     }
 
+    pub fn has_line_of_sight(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 0.05 {
+            return true;
+        }
+        let steps = (dist / 0.25).ceil() as usize;
+        for s in 1..steps {
+            let t = s as f32 / steps as f32;
+            let sx = x1 + dx * t;
+            let sy = y1 + dy * t;
+            if sx < 0.0 || sy < 0.0 {
+                return false;
+            }
+            let tx = sx.floor() as usize;
+            let ty = sy.floor() as usize;
+            if tx >= self.width || ty >= self.height {
+                return false;
+            }
+            if !self.is_passable(tx, ty) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn octile_heuristic(a: (usize, usize), b: (usize, usize)) -> i32 {
+        let dx = (a.0 as i32 - b.0 as i32).abs();
+        let dy = (a.1 as i32 - b.1 as i32).abs();
+        let (min_d, max_d) = if dx < dy { (dx, dy) } else { (dy, dx) };
+        min_d * 14 + (max_d - min_d) * 10
+    }
+
     pub fn find_path(&self, start: (usize, usize), goal: (usize, usize)) -> Option<Vec<(usize, usize)>> {
         if start == goal {
             return Some(Vec::new());
@@ -161,10 +196,10 @@ impl Grid {
         let mut heap = BinaryHeap::new();
 
         g_score[start_idx] = 0;
-        let h0 = ((start.0 as i32 - goal.0 as i32).abs() + (start.1 as i32 - goal.1 as i32).abs())
-            * 10;
+        let h0 = Self::octile_heuristic(start, goal);
         heap.push(AStarNode {
             f_score: h0,
+            g_score: 0,
             pos: start_idx,
         });
 
@@ -182,7 +217,15 @@ impl Grid {
         let mut expanded = 0usize;
         let max_expand = (total * 2).min(4500);
 
-        while let Some(AStarNode { pos, .. }) = heap.pop() {
+        while let Some(AStarNode {
+            g_score: popped_g,
+            pos,
+            ..
+        }) = heap.pop()
+        {
+            if popped_g > g_score[pos] {
+                continue;
+            }
             if pos == goal_idx {
                 let mut path = Vec::new();
                 let mut cur = goal_idx;
@@ -227,11 +270,10 @@ impl Grid {
                 if tentative_g < g_score[n_idx] {
                     came_from[n_idx] = pos;
                     g_score[n_idx] = tentative_g;
-                    let h = ((ux as i32 - goal.0 as i32).abs()
-                        + (uy as i32 - goal.1 as i32).abs())
-                        * 10;
+                    let h = Self::octile_heuristic((ux, uy), goal);
                     heap.push(AStarNode {
                         f_score: tentative_g + h,
+                        g_score: tentative_g,
                         pos: n_idx,
                     });
                 }
@@ -239,5 +281,48 @@ impl Grid {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_grid(w: usize, h: usize) -> Grid {
+        Grid {
+            width: w,
+            height: h,
+            resources: vec![MAX_TILE_RESOURCE; w * h],
+            rocks: vec![false; w * h],
+        }
+    }
+
+    #[test]
+    fn octile_heuristic_is_admissible() {
+        assert_eq!(Grid::octile_heuristic((0, 0), (1, 1)), 14);
+        assert_eq!(Grid::octile_heuristic((0, 0), (3, 1)), 34);
+        assert_eq!(Grid::octile_heuristic((2, 2), (2, 2)), 0);
+    }
+
+    #[test]
+    fn find_path_avoids_corner_cutting_and_walls() {
+        let mut g = open_grid(6, 6);
+        let i1 = g.idx(2, 1);
+        let i2 = g.idx(1, 2);
+        g.rocks[i1] = true;
+        g.rocks[i2] = true;
+        let path = g.find_path((1, 1), (2, 2)).expect("path should exist");
+        assert!(path.len() >= 3);
+        assert!(!path.contains(&(2, 1)));
+        assert!(!path.contains(&(1, 2)));
+    }
+
+    #[test]
+    fn line_of_sight_blocked_by_rock() {
+        let mut g = open_grid(8, 8);
+        assert!(g.has_line_of_sight(1.5, 1.5, 6.5, 1.5));
+        let i = g.idx(3, 1);
+        g.rocks[i] = true;
+        assert!(!g.has_line_of_sight(1.5, 1.5, 6.5, 1.5));
     }
 }

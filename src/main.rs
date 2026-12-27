@@ -8,7 +8,7 @@ mod ui;
 
 use game::GameState;
 use macroquad::prelude::*;
-use types::{AppScreen, GameConfig};
+use types::{AppScreen, GameConfig, SidebarAction};
 use ui::draw_setup_menu;
 
 fn game_window_conf() -> Conf {
@@ -52,10 +52,16 @@ async fn run_game() {
                 if let Some(ref mut g) = game {
                     let dt = get_frame_time().min(0.05);
                     g.update(dt);
-                    let back_to_menu = g.draw();
-                    if back_to_menu {
-                        game = None;
-                        screen = AppScreen::Menu;
+                    let action = g.draw();
+                    match action {
+                        SidebarAction::Menu => {
+                            game = None;
+                            screen = AppScreen::Menu;
+                        }
+                        SidebarAction::Restart => {
+                            g.restart();
+                        }
+                        SidebarAction::None => {}
                     }
                 }
             }

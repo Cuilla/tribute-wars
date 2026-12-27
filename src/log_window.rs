@@ -1,9 +1,11 @@
-use crate::types::{faction_short_name, player_palette, AiDecisionEntry, DecisionCategory};
+use crate::types::{
+    faction_short_name, player_palette, truncate_chars, AiDecisionEntry, DecisionCategory,
+};
 use crate::ui::ui_button;
 use macroquad::miniquad::window::clipboard_set;
 use macroquad::prelude::*;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +14,7 @@ use std::thread;
 
 pub struct LogWindowHandle {
     path: PathBuf,
+    writer: Option<BufWriter<File>>,
     child: Option<Child>,
     keepalive: Option<ChildStdin>,
 }
@@ -22,26 +25,45 @@ impl LogWindowHandle {
         let path = std::env::temp_dir().join(filename);
         Self {
             path,
+            writer: None,
+            child: None,
+            keepalive: None,
+        }
+    }
+
+    pub fn detached() -> Self {
+        Self {
+            path: PathBuf::new(),
+            writer: None,
             child: None,
             keepalive: None,
         }
     }
 
     pub fn reset(&mut self, seed: u64, map_size: usize, num_players: usize) {
-        if let Ok(mut file) = File::create(&self.path) {
-            let _ = writeln!(file, "META\t{}\t{}\t{}", seed, map_size, num_players);
+        self.writer = None;
+        if let Ok(file) = File::create(&self.path) {
+            let mut writer = BufWriter::new(file);
+            let _ = writeln!(writer, "META\t{}\t{}\t{}", seed, map_size, num_players);
+            let _ = writer.flush();
+            self.writer = Some(writer);
         }
     }
 
     pub fn append(&mut self, entry: &AiDecisionEntry) {
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+        if self.writer.is_none() {
+            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                self.writer = Some(BufWriter::new(file));
+            }
+        }
+        if let Some(ref mut writer) = self.writer {
             let clean = entry
                 .message
                 .replace('\t', " ")
                 .replace('\r', " ")
                 .replace('\n', " ");
             let _ = writeln!(
-                file,
+                writer,
                 "ENTRY\t{}\t{:.2}\t{}\t{}\t{}",
                 entry.cycle,
                 entry.time_in_sim,
@@ -49,6 +71,7 @@ impl LogWindowHandle {
                 entry.category.tag(),
                 clean
             );
+            let _ = writer.flush();
         }
     }
 
@@ -103,8 +126,11 @@ impl LogWindowHandle {
 
 impl Drop for LogWindowHandle {
     fn drop(&mut self) {
+        self.writer = None;
         self.close();
-        let _ = fs::remove_file(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -459,11 +485,7 @@ pub async fn run_log_window(ipc_path: String) {
                     entry.player_color,
                 );
 
-                let msg = if entry.message.len() > max_msg_chars && max_msg_chars > 3 {
-                    format!("{}...", &entry.message[..max_msg_chars - 3])
-                } else {
-                    entry.message.clone()
-                };
+                let msg = truncate_chars(&entry.message, max_msg_chars);
                 draw_text(&msg, list_x + 200.0, ry + 13.0, 13.5, LIGHTGRAY);
             }
 

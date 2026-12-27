@@ -7,7 +7,25 @@ pub const WORKER_COST: f32 = 25.0;
 pub const SOLDIER_COST: f32 = 45.0;
 pub const PLANE_COST: f32 = 75.0;
 pub const PLANE_CAPACITY: usize = 3;
+pub const PLANE_LOW_HP_RATIO: f32 = 0.30;
+pub const PLANE_SAFE_HP_RATIO: f32 = 0.75;
+pub const PLANE_REPAIR_DURATION: f32 = 8.0;
+pub const PLANE_REPAIR_RATE: f32 = 0.10;
+pub const PLANE_RESERVE_RADIUS: f32 = 4.0;
+pub const FIXED_SIM_DT: f32 = 1.0 / 60.0;
 pub const SIDEBAR_WIDTH: f32 = 330.0;
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
 
 pub fn quota_for_map(map_size: usize) -> (f32, f32) {
     match map_size {
@@ -199,9 +217,17 @@ pub struct AiDecisionEntry {
     pub message: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SidebarAction {
+    None,
+    Menu,
+    Restart,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct AStarNode {
     pub f_score: i32,
+    pub g_score: i32,
     pub pos: usize,
 }
 
@@ -230,6 +256,7 @@ pub struct Player {
     pub base_tile: (usize, usize),
     pub base_hp: f32,
     pub base_max_hp: f32,
+    pub base_damage_timer: f32,
     pub resources: f32,
     pub total_mined: f32,
     pub total_tribute_sent: f32,
@@ -258,6 +285,8 @@ pub struct Unit {
     pub carrying: f32,
     pub worker_state: WorkerState,
     pub plane_state: PlaneState,
+    pub plane_retreating: bool,
+    pub plane_repair_timer: f32,
     pub cargo: Vec<CargoUnit>,
     pub path: Vec<(usize, usize)>,
     pub repath_timer: f32,

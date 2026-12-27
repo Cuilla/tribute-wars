@@ -153,7 +153,7 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> Option<GameState> {
     if ui_button(left + 94.0, y, 280.0, 44.0, "LAUNCH SIMULATION", true)
         || is_key_pressed(KeyCode::Enter)
     {
-        let seed = cfg.seed_input.parse::<u64>().unwrap_or(42);
+        let seed = cfg.seed_input.parse::<u64>().unwrap_or(0);
         return Some(GameState::new(seed, cfg.map_size, cfg.num_players));
     }
 
