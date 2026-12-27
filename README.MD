@@ -41,14 +41,14 @@ Any faction that fails to accumulate the required amount of resources is automat
 ## Named AI Factions (Selectable in Menu)
 
 Before launching a simulation, toggle which of the 8 AI factions participate (minimum 2). Each faction has its own archetype, economy targets, fortification limits/geometry, and air/tribute script:
-- **Crimson (`Warlord`)** — Aggressive rush, forward-angled walls (`12`), `3` turrets, skips bonus tribute unless huge surplus.
-- **Cobalt (`Architect`)** — Balanced master builder, extra walls (`24`) and `4` turrets, early reactors.
-- **Emerald (`Harvester`)** — Booming economy (`8` workers), prefers Mining shuttles, light walls (`10`) with more doors.
-- **Solar (`Inquisitor`)** — Tribute Hunter, claims bonus rewards immediately (`+0` threshold), sheltered defenses.
-- **Amethyst (`Skywright`)** — Airborne specialist (`3` planes), Mining logistics, agile skirmish style.
-- **Ember (`Pyromancer`)** — Ultra-aggressive rusher (`4` workers), minimal walls (`8`), forward-pushed turrets.
-- **Teal (`Sentinel`)** — Turtle defender, maximum walls (`26`) and `4` turrets built early.
-- **Nova (`Vanguard`)** — Balanced high-tech expansion (`6` workers, `2` planes, aggressive bonus hunting).
+- **Crimson (`Warlord`)** — Aggressive pressure (`6` workers, `2` planes, `3` turrets, `12` forward-angled walls, `7` early soldiers cap).
+- **Cobalt (`Architect`)** — Balanced builder (`6` workers, `2` planes, `3` turrets, `15` walls, early reactors).
+- **Emerald (`Harvester`)** — Glass-cannon economy (`7` workers, `1` plane, `1` turret, `12` light walls, Mining-focused).
+- **Solar (`Inquisitor`)** — Tribute Hunter (`6` workers, `1` plane, `2` turrets, `12` walls, `+0` bonus threshold, careful reserve).
+- **Amethyst (`Skywright`)** — Airborne specialist (`7` workers, `3` planes, `2` turrets, `10` walls, mixed Assault & Mining airlifts).
+- **Ember (`Pyromancer`)** — Early rusher (`6` workers, `2` planes, `3` turrets, `8` minimal walls, `8` early soldiers cap, forward turrets).
+- **Teal (`Sentinel`)** — Turtle defender (`6` workers, `1` plane, `3` turrets, `18` walls — highest fortification count).
+- **Nova (`Vanguard`)** — Balanced high-tech (`6` workers, `2` planes, `3` turrets, `12` walls, `+10` bonus threshold, flexible air-ground play).
 
 ### Base Fortifications (Cycle 2+)
 - **Organic Layout** — instead of a rigid square, each AI chooses placement dynamically based on terrain (hugging natural rocks and existing walls), enemy direction (turrets face enemies, reactors shelter behind the base), spacing, and per-faction angular waves.

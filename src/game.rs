@@ -1068,38 +1068,33 @@ impl GameState {
             let min_econ_workers = 3usize;
             let can_build_soldiers = self.cycle_number >= 2;
 
-            let reserve = match pers {
-                AiPersonality::TributeHunter => {
-                    if workers < min_econ_workers {
-                        if self.cycle_timer < 10.0 {
-                            quota * 1.0
-                        } else {
-                            0.0
-                        }
-                    } else if self.cycle_timer < 19.0 {
-                        quota * 1.55
-                    } else {
-                        quota * 0.5
-                    }
+            let profile = self.players[p_idx].profile;
+            let reserve = if workers < 2 {
+                0.0
+            } else if pers == AiPersonality::TributeHunter && workers < min_econ_workers {
+                if self.cycle_timer < 10.0 {
+                    quota
+                } else {
+                    0.0
                 }
-                _ => {
-                    if workers < 2 {
-                        0.0
-                    } else if urgent_tribute {
-                        quota * 1.05
-                    } else if self.cycle_timer < 20.0 {
-                        quota * 0.45
-                    } else {
-                        0.0
-                    }
-                }
+            } else if urgent_tribute {
+                quota * profile.reserve_urgent_factor
+            } else if self.cycle_timer < 20.0 {
+                quota * profile.reserve_early_factor
+            } else if pers == AiPersonality::TributeHunter {
+                quota * 0.15
+            } else {
+                0.0
             };
 
             let spendable = res - reserve;
 
             let post_victory = self.winner_announced;
-            let profile = self.players[p_idx].profile;
-            let soldier_cap = 18usize;
+            let soldier_cap = if self.cycle_number <= 3 {
+                profile.max_soldiers_early
+            } else {
+                18
+            };
             let quiet_map = self.sim_time - self.last_combat_time >= 15.0;
             let high_quota = quota >= 500.0;
             let worker_bonus = if matches!(
@@ -1299,12 +1294,13 @@ impl GameState {
 
             // Build fortifications on their own cooldown so AIs actively fortify
             // during the match and expand organically with houses/walls/doors after victory.
+            let fort_min_workers = target_workers.saturating_sub(1).max(min_econ_workers);
             let fort_ready = if post_victory {
                 can_build_fort && workers >= 1
             } else {
                 can_build_fort
                     && can_build_soldiers
-                    && workers >= min_econ_workers
+                    && (workers >= fort_min_workers || (enemy_near_base && workers >= min_econ_workers))
                     && (soldiers >= profile.fort_early_soldiers || enemy_near_base)
             };
             if fort_ready {
@@ -2716,10 +2712,9 @@ impl GameState {
                     }
                 }
 
-                let prefer_assault = !self.players[owner].profile.prefer_mining_shuttle
-                    && near_soldiers >= 2
-                    && (self.players[owner].personality == AiPersonality::Aggressive
-                        || near_soldiers >= near_workers);
+                let prefer_assault = self.cycle_timer >= 14.0
+                    && near_soldiers >= self.players[owner].profile.assault_min_soldiers
+                    && near_soldiers >= near_workers.saturating_sub(2);
 
                 // First check if distant returning/full workers need a ride back to base
                 let max_carry = 22.0 * self.players[owner].carry_mult;
@@ -3572,7 +3567,7 @@ mod tests {
         let mut st = test_state(28, 2);
         let (bx, by) = st.players[0].base_tile;
         st.players[0].resources = 110.0; // below quota=120 / urgent reserve=126
-        for _ in 0..3 {
+        for _ in 0..5 {
             st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
         }
         st.units.push(GameState::make_unit(0, UnitKind::Soldier, bx as f32 + 1.5, by as f32 + 0.5, 1.0));
@@ -3708,7 +3703,7 @@ mod tests {
         st.cycle_timer = 30.0; // no urgent reserve
         st.players[0].resources = 250.0;
         let (bx, by) = st.players[0].base_tile;
-        for _ in 0..3 {
+        for _ in 0..5 {
             st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
         }
         for _ in 0..3 {
@@ -4003,7 +3998,7 @@ mod tests {
         st.cycle_timer = 6.0; // urgent_tribute = true
         st.players[0].resources = 110.0; // below quota=120 / urgent reserve=126
         st.players[0].base_damage_timer = 0.0;
-        for _ in 0..3 {
+        for _ in 0..5 {
             st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
         }
         for _ in 0..2 {
