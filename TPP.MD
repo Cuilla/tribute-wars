@@ -1,42 +1,42 @@
-# Руководство по языку T++ (Tribute++)
+# T++ (Tribute++) Language Guide
 
-**T++ (Tribute++)** — встроенный скриптовый язык для написания собственных ИИ в режиме **Benchmark Mode (`BENCHMARK (T++)`)** игры *Tribute Wars: AI Spectator Arena*.
-
----
-
-## 1. Быстрый старт
-
-1. Запустите игру и в главном меню нажмите **`BENCHMARK (T++)`**.
-2. В левой панели уже загружены примеры скриптов из папки `scripts/` (`titan_eco.tpp`, `sky_blitz.tpp`).
-3. Чтобы добавить свой скрипт:
-   - нажмите **`+ New`** (или **`Paste`** из буфера обмена), отредактируйте код во встроенном редакторе и нажмите **`Save & Add`**;
-   - либо сохраните файл с расширением **`.tpp`** в папку `scripts/` и нажмите **`Scan`**.
-4. При желании включите встроенных соперников (`Cri`, `Cob`, `Eme`, `Sol`, `Ame`, `Emb`, `Tea`, `Nov`).
-5. Выберите размер карты (`28`, `38`, `48`, `60`), число матчей (`10`, `25`, `50`, `100`) и нажмите **`RUN BENCHMARK`**.
-6. По мере выполнения матчей справа обновляется таблица результатов (можно нажать **`Copy Table`**, чтобы скопировать таблицу в Markdown).
-
-> Минимум нужно **2 участника** (например, 2 своих T++-скрипта или 1 скрипт + 1 встроенный ИИ). Если участников больше `8`, на каждый матч случайным образом выбирается сбалансированная восьмёрка.
+**T++ (Tribute++)** is the built-in scripting language for writing custom AI controllers in the **Benchmark Mode (`BENCHMARK (T++)`)** of *Tribute Wars: AI Spectator Arena*.
 
 ---
 
-## 2. Структура скрипта
+## 1. Quick Start
 
-Каждый T++-файл содержит один блок `ai "Имя" { ... }`:
+1. Launch the game and click **`BENCHMARK (T++)`** on the main menu.
+2. Example scripts from the `scripts/` folder (`titan_eco.tpp`, `sky_blitz.tpp`) are automatically loaded in the left panel.
+3. To add your own script:
+   - click **`+ New`** (or **`Paste`** from the clipboard), edit the code in the built-in editor, and click **`Save & Add`**;
+   - or save a **`.tpp`** file into the `scripts/` folder and click **`Scan`**.
+4. Optionally toggle built-in AI opponents (`Cri`, `Cob`, `Eme`, `Sol`, `Ame`, `Emb`, `Tea`, `Nov`).
+5. Choose a map size (`28`, `38`, `48`, `60`), number of matches (`10`, `25`, `50`, `100`), and click **`RUN BENCHMARK`**.
+6. As matches finish, the results table on the right updates live (click **`Copy Table`** to copy it as Markdown).
+
+> At least **2 participants** are required (for example, 2 custom T++ scripts or 1 script + 1 built-in AI). If more than `8` participants are enabled, each match drafts a balanced random roster of `8`.
+
+---
+
+## 2. Script Structure
+
+Every T++ file contains a single `ai "Name" { ... }` block:
 
 ```tpp
 ai "Iron Bastion" {
-    // Комментарии: // до конца строки (или #, если это не цвет #RRGGBB)
+    // Comments: // to end of line (or # when not a #RRGGBB hex color)
     color = #E74C3C
     archetype = "Fortress"
 
-    // Декларативные параметры (необязательные)
+    // Declarative parameters (optional)
     workers = 6
     planes = 2
     turrets = 3
     walls = 14
     bonus_extra = 15
 
-    // Динамические правила (выполняются сверху вниз каждый тик ИИ)
+    // Dynamic rules (evaluated top-to-bottom on every AI tick)
     when timer < 12.5 {
         reserve quota * 1.05
     }
@@ -52,122 +52,122 @@ ai "Iron Bastion" {
 }
 ```
 
-### Два режима работы
-- **Только параметры (без правил `when`/`if`)**: используется стандартная логика Tribute Wars с вашими параметрами (`workers`, `walls`, `turrets`, `reserve_early`, `bonus_extra` и т. д.). Удобно для быстрой настройки стратегий.
-- **С правилами (`when`/`if`)**: игра каждый тик исполняет ваши правила сверху вниз. Вы сами решаете, когда копить на дань, строить юниты, укрепления, менять режим самолётов и т. д.
+### Two Execution Modes
+- **Parameters only (no `when`/`if` rules)**: uses the standard Tribute Wars AI logic parameterized by your values (`workers`, `walls`, `turrets`, `reserve_early`, `bonus_extra`, etc.). Great for quick strategy tuning.
+- **With rules (`when`/`if`)**: the game evaluates your rules top-to-bottom on every AI tick. You directly control when to save for tribute, build units or fortifications, switch aircraft modes, and so on.
 
-> Правило первого цикла (`C1`): строить солдат, самолёты и укрепления можно только начиная со **2-го цикла** (`cycle >= 2`).
+> Cycle 1 rule (`C1`): soldiers, planes, and fortifications can only be built starting from **Cycle 2** (`cycle >= 2`).
 
 ---
 
-## 3. Декларативные параметры
+## 3. Declarative Parameters
 
-| Параметр | Тип | Диапазон / значения | Описание |
+| Parameter | Type | Range / Values | Description |
 |---|---|---|---|
-| `color` | `#RRGGBB` | hex-цвет | Цвет фракции на графиках и в таблице |
-| `archetype` | `"строка"` | любой текст | Короткая подпись стратегии |
-| `personality` | идентификатор | `balanced`, `aggressive`, `economic`, `tribute_hunter` | Базовый характер (если нет правил `when`) |
-| `workers` | число | `1..20` | Целевое число рабочих |
-| `planes` | число | `0..8` | Целевое число самолётов |
-| `turrets` | число | `0..8` | Целевое число турелей |
-| `walls` | число | `0..40` | Лимит стен |
-| `doors_ratio` | число | `1..12` | Отношение стен/домов к дверям |
-| `bonus_extra` | число | `>= 0` | Запас сверх `bonus_min` для бонусной дани |
-| `reserve_early` | число | `0.0..2.0` | Доля `quota`, резервируемая при `timer < 20` |
-| `reserve_urgent` | число | `0.0..2.5` | Доля `quota`, резервируемая при `timer < 12.5` |
-| `fort_soldiers` | число | `0..18` | Минимум солдат для начала застройки |
-| `assault_soldiers` | число | `2..18` | Минимум солдат у базы для `Assault`-вылета |
-| `early_soldiers` | число | `0..18` | Лимит солдат в циклах `C1–C3` |
-| `wall_bias` | число | `-4.0..6.0` | Смещение стен в сторону ближайшего врага |
-| `turret_dist` | число | `2.0..5.5` | Желаемая дистанция турелей от базы |
-| `wave` | число | `0.0..8.0` | Частота волнистости органичных стен |
+| `color` | `#RRGGBB` | hex color | Faction color in charts and results table |
+| `archetype` | `"string"` | any text | Short strategy label |
+| `personality` | identifier | `balanced`, `aggressive`, `economic`, `tribute_hunter` | Base personality (when no `when` rules are defined) |
+| `workers` | number | `1..20` | Target worker count |
+| `planes` | number | `0..8` | Target plane count |
+| `turrets` | number | `0..8` | Target turret count |
+| `walls` | number | `0..40` | Wall limit |
+| `doors_ratio` | number | `1..12` | Wall/house-to-door ratio |
+| `bonus_extra` | number | `>= 0` | Surplus above `bonus_min` required to send bonus tribute |
+| `reserve_early` | number | `0.0..2.0` | Fraction of `quota` reserved when `timer < 20` |
+| `reserve_urgent` | number | `0.0..2.5` | Fraction of `quota` reserved when `timer < 12.5` |
+| `fort_soldiers` | number | `0..18` | Minimum soldiers before building fortifications |
+| `assault_soldiers` | number | `2..18` | Minimum soldiers near base to launch an `Assault` airlift |
+| `early_soldiers` | number | `0..18` | Soldier cap during cycles `C1–C3` |
+| `wall_bias` | number | `-4.0..6.0` | Wall placement bias toward the nearest enemy |
+| `turret_dist` | number | `2.0..5.5` | Preferred turret distance from base |
+| `wave` | number | `0.0..8.0` | Angular wave frequency for organic wall shapes |
 
 ---
 
-## 4. Правила и действия
+## 4. Rules and Actions
 
-Синтаксис правила (вместо `when` можно писать `if`):
+Rule syntax (`if` can be used as an alias for `when`):
 
 ```tpp
-when <условие> {
-    <действие 1>
-    <действие 2>
+when <condition> {
+    <action 1>
+    <action 2>
 }
 ```
 
-### Доступные действия
-| Действие | Описание |
+### Available Actions
+| Action | Description |
 |---|---|
-| `build worker` | Построить рабочего (`25`) |
-| `build soldier` | Построить солдата (`45`, с `C2+`) |
-| `build plane` | Построить самолёт (`75`, с `C2+`) |
-| `build wall` | Построить стену (`15`, с `C2+`) |
-| `build door` | Построить сквозную дверь в стенах (`20`, с `C2+`) |
-| `build turret` | Построить турель (`55`, с `C2+`, требует `1` энергию) |
-| `build reactor` | Построить реактор (`65`, с `C2+`, даёт `+2` энергии) |
-| `build house` | Построить дом (`20`, с `C2+`, приносит `+1.5/s`) |
-| `reserve <выражение>` | Переопределяет резерв дани на текущий тик (пересчитывает `spendable`) |
-| `bonus <выражение>` | Динамически задаёт порог бонусной дани |
-| `air assault` | Самолёты предпочитают воздушный десант (`Assault`) |
-| `air mining` | Самолёты возят рабочих и забирают их обратно (`Mining` / `Pickup`) |
-| `air auto` | Автоматический выбор миссии по профилю |
-| `stop` | Остановить проверку остальных правил на этом тике |
+| `build worker` | Train a Worker (`25`) |
+| `build soldier` | Train a Soldier (`45`, `C2+`) |
+| `build plane` | Build a Plane (`75`, `C2+`) |
+| `build wall` | Build a Wall (`15`, `C2+`) |
+| `build door` | Build a pass-through Door in walls (`20`, `C2+`) |
+| `build turret` | Build a Turret (`55`, `C2+`, requires `1` power) |
+| `build reactor` | Build a Reactor (`65`, `C2+`, supplies `+2` power) |
+| `build house` | Build a House (`20`, `C2+`, generates `+1.5/s` passive income) |
+| `reserve <expr>` | Override the tribute reserve for this tick (updates `spendable`) |
+| `bonus <expr>` | Dynamically set the bonus tribute threshold |
+| `air assault` | Prefer aerial troop drops (`Assault`) |
+| `air mining` | Focus planes on worker shuttles & pickups (`Mining` / `Pickup`) |
+| `air auto` | Automatic mission selection based on profile |
+| `stop` | Stop evaluating further rules on this tick |
 
-За один тик может построиться не больше **одного юнита** (при готовом `build_cooldown`) и **одного строения** (при готовом `fort_cooldown`).
+At most **one unit** (when `build_cooldown` is ready) and **one building** (when `fort_cooldown` is ready) can be constructed per tick.
 
 ---
 
-## 5. Встроенные переменные
+## 5. Built-in Variables
 
-### Экономика и цикл
-- `cycle` — номер текущего цикла (`1, 2, 3...`).
-- `timer` — оставшиеся секунды до выплаты дани (`35.0 → 0.0`).
-- `quota` — обязательная квота текущего цикла.
-- `res` (или `resources`) — текущие ресурсы фракции.
-- `reserve` — текущий резерв на дань.
-- `spendable` — `res - reserve` (свободные ресурсы).
-- `rewards` — количество уже полученных бонусных наград.
-- `house_income` — текущий пассивный доход от домов в секунду.
-- `total_mined` — всего добыто за матч.
+### Economy & Cycle
+- `cycle` — current cycle number (`1, 2, 3...`).
+- `timer` — seconds remaining until tribute check (`35.0 → 0.0`).
+- `quota` — mandatory tribute quota for the current cycle.
+- `res` (or `resources`) — current faction resources.
+- `reserve` — current tribute reserve.
+- `spendable` — `res - reserve` (available surplus).
+- `rewards` — number of bonus rewards unlocked so far.
+- `house_income` — current passive income per second from Houses.
+- `total_mined` — total resources mined in the match.
 
-### Армия, флот и строения
-- `workers`, `soldiers`, `planes` — текущее число юнитов (включая пассажиров в самолётах).
-- `turrets`, `reactors`, `walls`, `doors`, `houses` — количество живых построек.
-- `power_used`, `power_cap` — потреблённая и доступная энергия.
+### Units, Fleet & Structures
+- `workers`, `soldiers`, `planes` — current unit counts (including passengers aboard planes).
+- `turrets`, `reactors`, `walls`, `doors`, `houses` — alive building counts.
+- `power_used`, `power_cap` — consumed and available power.
 
-### Обстановка и бой
-- `enemies` — вражеских солдат в радиусе `< 10` тайлов от базы.
-- `defenders` — своих солдат в радиусе `< 10` тайлов от базы.
-- `enemy_near` — `true`/`1`, если враг ближе `7.5` тайлов.
-- `base_hp`, `base_max_hp` — текущее и максимальное HP базы.
-- `base_under_attack` — `true`/`1`, если база недавно теряла HP.
-- `quiet` — `true`/`1`, если на карте `>= 15s` не было боёв.
-- `alive_factions` — число живых фракций.
-- `win_mode` — `true`/`1`, если фракция уже победила (мирная эра).
+### Combat & Situation
+- `enemies` — enemy soldiers within `< 10` tiles of base.
+- `defenders` — own soldiers within `< 10` tiles of base.
+- `enemy_near` — `true`/`1` if an enemy soldier is within `< 7.5` tiles.
+- `base_hp`, `base_max_hp` — current and maximum base HP.
+- `base_under_attack` — `true`/`1` if the base recently lost HP.
+- `quiet` — `true`/`1` if no combat occurred anywhere for `>= 15s`.
+- `alive_factions` — number of surviving factions.
+- `win_mode` — `true`/`1` if this faction has already won (Peace Era).
 
-### Константы цен
+### Cost Constants
 - `worker_cost` (`25`), `soldier_cost` (`45`), `plane_cost` (`75`)
 - `wall_cost` (`15`), `door_cost` (`20`), `turret_cost` (`55`), `reactor_cost` (`65`), `house_cost` (`20`)
 
 ---
 
-## 6. Операторы и функции
+## 6. Operators & Functions
 
-- **Арифметика**: `+`, `-`, `*`, `/`, унарный `-`, скобки `(...)` (деление на `0` безопасно возвращает `0`).
-- **Сравнения**: `==`, `!=`, `<`, `<=`, `>`, `>=`.
-- **Логика**: `and` / `&&`, `or` / `||`, `not` / `!`.
-- **Булевы литералы**: `true` (`1`), `false` (`0`).
-- **Функции**:
-  - `min(a, b)` — минимум из двух чисел.
-  - `max(a, b)` — максимум из двух чисел.
-  - `clamp(x, lo, hi)` — ограничить `x` диапазоном `[lo, hi]`.
-  - `abs(x)` — модуль числа.
+- **Arithmetic**: `+`, `-`, `*`, `/`, unary `-`, parentheses `(...)` (division by `0` safely returns `0`).
+- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=`.
+- **Logic**: `and` / `&&`, `or` / `||`, `not` / `!`.
+- **Boolean literals**: `true` (`1`), `false` (`0`).
+- **Functions**:
+  - `min(a, b)` — minimum of two numbers.
+  - `max(a, b)` — maximum of two numbers.
+  - `clamp(x, lo, hi)` — clamp `x` to `[lo, hi]`.
+  - `abs(x)` — absolute value.
 
 ---
 
-## 7. Примеры стратегий
+## 7. Strategy Examples
 
-### Пример 1: Чистая декларативная настройка (без `when`)
+### Example 1: Pure Declarative Tuning (no `when` rules)
 ```tpp
 ai "Steel Wall" {
     color = #5DADE2
@@ -182,7 +182,7 @@ ai "Steel Wall" {
 }
 ```
 
-### Пример 2: Умный «Домостроитель» с пассивным доходом
+### Example 2: Smart Civic Builder with Passive House Income
 ```tpp
 ai "Civic Empire" {
     color = #F4D03F
@@ -205,23 +205,23 @@ ai "Civic Empire" {
         stop
     }
 
-    // В начале фокус на рабочих
+    // Focus on workers early
     when workers < 6 and spendable >= worker_cost {
         build worker
     }
 
-    // При перевесе врага — оборона
+    // Defend if outnumbered near base
     when cycle >= 2 and enemies > defenders and res >= soldier_cost {
         build soldier
         stop
     }
 
-    // Строим дома для пассивного дохода (+1.5/s)
+    // Build Houses for passive income (+1.5/s each)
     when cycle >= 2 and workers >= 5 and houses < 8 and spendable >= house_cost {
         build house
     }
 
-    // 1 реактор и 2 турели для защиты квартала
+    // 1 Reactor + 2 Turrets to protect the district
     when cycle >= 2 and turrets < 2 and power_used >= power_cap and spendable >= reactor_cost {
         build reactor
     }
@@ -244,7 +244,7 @@ ai "Civic Empire" {
 }
 ```
 
-### Пример 3: Агрессор с адаптацией под квоту
+### Example 3: Quota-Adaptive Aggressor
 ```tpp
 ai "Red Comet" {
     color = #FF5252
@@ -291,24 +291,24 @@ ai "Red Comet" {
 
 ---
 
-## 8. Как читать таблицу результатов
+## 8. Reading the Results Table
 
-| Столбец | Значение |
+| Column | Meaning |
 |---|---|
-| `#` | Место (сортировка по `Win%`, при равенстве — по `AvgCyc`) |
-| `AI Name` | Имя скрипта из `ai "..."` или встроенного ИИ |
-| `Type` | `T++` (кастомный скрипт) или `AI` (встроенный) |
-| `G` / `W` | Сыгранные матчи / победы |
-| `Win%` | Процент побед |
-| `AvgCyc` | Среднее число прожитых циклов |
-| `QuotaE` | Выбывания из-за неуплаты квоты |
-| `CmbtE` | Выбывания из-за уничтожения базы в бою |
-| `AvgRw` | Среднее число бонусных наград |
-| `AvgMin` | Средний объём добытых ресурсов |
-| `PkBld` | Среднее пиковое количество построек |
+| `#` | Rank (sorted by `Win%`, tie-broken by `AvgCyc`) |
+| `AI Name` | Script name from `ai "..."` or built-in AI |
+| `Type` | `T++` (custom script) or `AI` (built-in) |
+| `G` / `W` | Games played / Wins |
+| `Win%` | Win percentage |
+| `AvgCyc` | Average cycles survived |
+| `QuotaE` | Eliminations from missed tribute quota |
+| `CmbtE` | Eliminations from base destruction in combat |
+| `AvgRw` | Average bonus rewards unlocked |
+| `AvgMin` | Average total resources mined |
+| `PkBld` | Average peak building count |
 
-## 9. Советы по балансу и отладке
-- Если ваш скрипт часто выбывает в **`QuotaE`** — увеличьте `workers`, добавьте `reserve quota * 1.05` при `timer < 12.5` и переключите самолёты на `air mining` перед квотой.
-- Если часто выбывает в **`CmbtE`** — добавьте правило `when cycle >= 2 and base_under_attack and res >= 45 { build soldier; stop }`, стройте 1 реактор + 2 турели и немного стен.
-- Если при нажатии **`Save & Add`** появилась красная строка внизу редактора — в ней указан точный номер строки (`Line N: ...`).
-- Имена файлов в `./scripts/` создаются автоматически из имени ИИ (латиница + `_`).
+## 9. Balance & Debugging Tips
+- If your script suffers many **`QuotaE`** losses — increase `workers`, add `reserve quota * 1.05` when `timer < 12.5`, and switch planes to `air mining` before quota checks.
+- If it suffers many **`CmbtE`** losses — add `when cycle >= 2 and base_under_attack and res >= 45 { build soldier; stop }`, build 1 Reactor + 2 Turrets, and add perimeter Walls.
+- If **`Save & Add`** shows a red status line at the bottom of the editor, it includes the exact line number (`Line N: ...`).
+- Saved filenames in `./scripts/` are generated automatically from the AI name (alphanumeric + `_`).
