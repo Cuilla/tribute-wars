@@ -19,6 +19,7 @@ pub struct GameState {
     pub event_copy_timer: f32,
     pub log_window: LogWindowHandle,
     pub sim_time: f32,
+    pub last_combat_time: f32,
     pub sim_accumulator: f32,
     pub cycle_number: u32,
     pub cycle_timer: f32,
@@ -160,6 +161,7 @@ impl GameState {
                 power_produced: 0,
                 power_used: 0,
                 house_income_rate: 0.0,
+                mining_danger_zones: Vec::new(),
             };
 
             units.push(Self::make_unit(
@@ -189,6 +191,7 @@ impl GameState {
             event_copy_timer: 0.0,
             log_window,
             sim_time: 0.0,
+            last_combat_time: 0.0,
             sim_accumulator: 0.0,
             cycle_number: 1,
             cycle_timer: BASE_CYCLE_DURATION,
@@ -495,6 +498,7 @@ impl GameState {
                 }
                 SimAction::DamageUnit { target_idx, dmg } => {
                     if target_idx < self.units.len() && self.units[target_idx].alive {
+                        self.last_combat_time = self.sim_time;
                         self.units[target_idx].hp -= dmg;
                         if self.units[target_idx].hp <= 0.0 {
                             let is_plane = self.units[target_idx].kind == UnitKind::Plane;
@@ -565,6 +569,7 @@ impl GameState {
                     dmg,
                 } => {
                     if building_idx < self.buildings.len() && self.buildings[building_idx].alive {
+                        self.last_combat_time = self.sim_time;
                         self.buildings[building_idx].hp -= dmg;
                         if self.buildings[building_idx].hp <= 0.0 {
                             let b_owner = self.buildings[building_idx].owner;
@@ -603,6 +608,7 @@ impl GameState {
                         self.players[player_idx].base_hp =
                             (self.players[player_idx].base_hp - dmg).max(0.0);
                         if dmg > 0.0 {
+                            self.last_combat_time = self.sim_time;
                             self.players[player_idx].base_damage_timer = 4.0;
                         }
                         let hp = self.players[player_idx].base_hp;
@@ -764,6 +770,28 @@ impl GameState {
                             }
                         }
 
+                        if mission == PlaneMission::Mining {
+                            let enemy_near_drop = self.units.iter().any(|u| {
+                                u.alive
+                                    && u.owner != owner
+                                    && u.kind == UnitKind::Soldier
+                                    && self.players[u.owner].alive
+                                    && ((u.x - tx).powi(2) + (u.y - ty).powi(2)).sqrt()
+                                        <= MINING_DANGER_RADIUS
+                            });
+                            if enemy_near_drop {
+                                self.add_mining_danger_zone(owner, tx, ty, MINING_DANGER_DURATION);
+                                self.push_decision(
+                                    owner,
+                                    DecisionCategory::Mining,
+                                    format!(
+                                        "Blacklisted ambush zone ({:.0},{:.0}) for {:.0}s",
+                                        tx, ty, MINING_DANGER_DURATION
+                                    ),
+                                );
+                            }
+                        }
+
                         let mission_label = match mission {
                             PlaneMission::Assault => "Assault drop",
                             PlaneMission::Mining => "Mining drop",
@@ -808,6 +836,9 @@ impl GameState {
                     message,
                 } => {
                     self.push_decision(player_idx, category, message);
+                }
+                SimAction::MarkDangerZone { player_idx, x, y } => {
+                    self.add_mining_danger_zone(player_idx, x, y, MINING_DANGER_DURATION);
                 }
             }
         }
@@ -967,6 +998,12 @@ impl GameState {
                 (self.players[p_idx].base_damage_timer - dt).max(0.0);
             self.players[p_idx].fort_cooldown =
                 (self.players[p_idx].fort_cooldown - dt).max(0.0);
+            for zone in &mut self.players[p_idx].mining_danger_zones {
+                zone.2 -= dt;
+            }
+            self.players[p_idx]
+                .mining_danger_zones
+                .retain(|z| z.2 > 0.0);
 
             if urgent_tribute && self.players[p_idx].urgent_logged_cycle != cycle {
                 self.players[p_idx].urgent_logged_cycle = cycle;
@@ -1020,8 +1057,13 @@ impl GameState {
                 }
             }
             let base_losing_hp = self.players[p_idx].base_damage_timer > 0.0;
-            let outnumbered_in_10 = enemies_in_10 > 0 && enemies_in_10 > defenders_in_10;
-            let critical_threat = base_losing_hp || outnumbered_in_10;
+            let severe_outnumber = if urgent_tribute {
+                enemies_in_10 > 0
+                    && (defenders_in_10 == 0 || enemies_in_10 >= defenders_in_10 + 2)
+            } else {
+                enemies_in_10 > 0 && enemies_in_10 > defenders_in_10
+            };
+            let critical_threat = base_losing_hp || severe_outnumber;
 
             let min_econ_workers = 3usize;
             let can_build_soldiers = self.cycle_number >= 2;
@@ -1058,9 +1100,22 @@ impl GameState {
             let post_victory = self.winner_announced;
             let profile = self.players[p_idx].profile;
             let soldier_cap = 18usize;
-            let target_workers = profile.target_workers;
+            let quiet_map = self.sim_time - self.last_combat_time >= 15.0;
+            let high_quota = quota >= 500.0;
+            let worker_bonus = if matches!(
+                pers,
+                AiPersonality::Balanced | AiPersonality::Aggressive
+            ) && self.cycle_number >= 2
+                && (quiet_map || high_quota)
+            {
+                if high_quota && planes >= 1 { 2 } else { 1 }
+            } else {
+                0
+            };
+            let target_workers = profile.target_workers + worker_bonus;
             let extra_worker_cap = target_workers + 2;
             let target_planes = profile.target_planes;
+            let worker_soldier_slack = if quiet_map || high_quota { 2 } else { 1 };
 
             let mut spawn_choice: Option<(UnitKind, f32, String)> = None;
 
@@ -1164,7 +1219,7 @@ impl GameState {
                 } else if workers >= min_econ_workers
                     && workers < target_workers
                     && spendable >= WORKER_COST
-                    && (!can_build_soldiers || workers <= soldiers + 1)
+                    && (!can_build_soldiers || workers <= soldiers + worker_soldier_slack)
                 {
                     spawn_choice = Some((
                         UnitKind::Worker,
@@ -1873,8 +1928,41 @@ impl GameState {
         None
     }
 
+    fn add_mining_danger_zone(&mut self, owner: usize, x: f32, y: f32, duration: f32) {
+        if owner >= self.players.len() {
+            return;
+        }
+        for z in &mut self.players[owner].mining_danger_zones {
+            let d_sq = (z.0 - x).powi(2) + (z.1 - y).powi(2);
+            if d_sq <= 3.5 * 3.5 {
+                z.2 = z.2.max(duration);
+                return;
+            }
+        }
+        self.players[owner].mining_danger_zones.push((x, y, duration));
+    }
+
+    fn is_mining_zone_dangerous(&self, owner: usize, tx: f32, ty: f32) -> bool {
+        let r_sq = MINING_DANGER_RADIUS * MINING_DANGER_RADIUS;
+        if self.players[owner]
+            .mining_danger_zones
+            .iter()
+            .any(|&(dx, dy, t)| t > 0.0 && (tx - dx).powi(2) + (ty - dy).powi(2) <= r_sq)
+        {
+            return true;
+        }
+        self.units.iter().any(|u| {
+            u.alive
+                && u.owner != owner
+                && u.kind == UnitKind::Soldier
+                && self.players[u.owner].alive
+                && (u.x - tx).powi(2) + (u.y - ty).powi(2) <= r_sq
+        })
+    }
+
     fn find_distant_rich_tile(
         &self,
+        owner: usize,
         bx: f32,
         by: f32,
         reserved: &[(f32, f32)],
@@ -1906,6 +1994,9 @@ impl GameState {
                     .iter()
                     .any(|&(rx, ry)| (tx - rx).powi(2) + (ty - ry).powi(2) < reserve_r_sq)
                 {
+                    continue;
+                }
+                if self.is_mining_zone_dangerous(owner, tx, ty) {
                     continue;
                 }
                 let score = res * 0.6 - dist * 1.4;
@@ -1980,14 +2071,20 @@ impl GameState {
                 let enemy_owner = enemy.owner;
                 self.units[i].worker_state = WorkerState::Returning;
                 self.units[i].path.clear();
+                actions.push(SimAction::MarkDangerZone {
+                    player_idx: owner,
+                    x: wx,
+                    y: wy,
+                });
                 if self.units[i].decision_cooldown <= 0.0 {
                     self.units[i].decision_cooldown = 6.0;
                     actions.push(SimAction::LogDecision {
                         player_idx: owner,
                         category: DecisionCategory::Mining,
                         message: format!(
-                            "Worker retreating from {} soldier",
-                            self.players[enemy_owner].short_name()
+                            "Worker retreating from {} soldier (danger zone {:.0}s)",
+                            self.players[enemy_owner].short_name(),
+                            MINING_DANGER_DURATION
                         ),
                     });
                 }
@@ -2494,11 +2591,28 @@ impl GameState {
         self.units[i].decision_cooldown = (self.units[i].decision_cooldown - dt).max(0.0);
         let dist_home = ((ux - base_x).powi(2) + (uy - base_y).powi(2)).sqrt();
 
-        if self.units[i].hp < self.units[i].max_hp * PLANE_LOW_HP_RATIO
-            && !self.units[i].plane_retreating
-        {
+        let res = self.units[i].hp < self.units[i].max_hp * PLANE_LOW_HP_RATIO;
+        if res && !self.units[i].plane_retreating {
             self.units[i].plane_retreating = true;
             self.units[i].plane_repair_timer = PLANE_REPAIR_DURATION;
+            if let PlaneState::Loading {
+                mission: PlaneMission::Mining,
+                target_x,
+                target_y,
+                ..
+            }
+            | PlaneState::InTransit {
+                mission: PlaneMission::Mining,
+                target_x,
+                target_y,
+            } = self.units[i].plane_state
+            {
+                actions.push(SimAction::MarkDangerZone {
+                    player_idx: owner,
+                    x: target_x,
+                    y: target_y,
+                });
+            }
             if !self.units[i].cargo.is_empty() {
                 let mission = match self.units[i].plane_state {
                     PlaneState::Loading { mission, .. }
@@ -2718,7 +2832,7 @@ impl GameState {
                     }
                 }
 
-                if total_workers >= 3 && near_workers >= 2 {
+                if total_workers >= 3 && near_workers >= 2 && self.cycle_timer >= 5.0 {
                     let reserved: Vec<(f32, f32)> = self
                         .units
                         .iter()
@@ -2747,7 +2861,9 @@ impl GameState {
                             }
                         })
                         .collect();
-                    if let Some((rx, ry)) = self.find_distant_rich_tile(base_x, base_y, &reserved) {
+                    if let Some((rx, ry)) =
+                        self.find_distant_rich_tile(owner, base_x, base_y, &reserved)
+                    {
                         let drop_x = rx as f32 + 0.5;
                         let drop_y = ry as f32 + 0.5;
                         self.units[i].plane_state = PlaneState::Loading {
@@ -2783,6 +2899,19 @@ impl GameState {
             } => {
                 let new_timer = wait_timer - dt;
                 let cargo_len = self.units[i].cargo.len();
+
+                if mission == PlaneMission::Mining && self.cycle_timer < 5.0 {
+                    if cargo_len > 0 {
+                        actions.push(SimAction::UnloadPlane {
+                            plane_idx: i,
+                            tx: base_x,
+                            ty: base_y,
+                            mission: PlaneMission::Pickup,
+                        });
+                    }
+                    self.units[i].plane_state = PlaneState::Idle;
+                    return;
+                }
 
                 if cargo_len >= PLANE_CAPACITY {
                     self.units[i].plane_state = PlaneState::InTransit {
@@ -3339,6 +3468,7 @@ mod tests {
                 power_produced: 0,
                 power_used: 0,
                 house_income_rate: 0.0,
+                mining_danger_zones: Vec::new(),
             });
         }
         let (q, step) = quota_for_map(map_size);
@@ -3356,6 +3486,7 @@ mod tests {
             event_copy_timer: 0.0,
             log_window: LogWindowHandle::detached(),
             sim_time: 20.0,
+            last_combat_time: 20.0,
             sim_accumulator: 0.0,
             cycle_number: 2,
             cycle_timer: 5.0, // urgent_tribute = true
@@ -3413,6 +3544,7 @@ mod tests {
     #[test]
     fn plane_mining_targets_are_reserved() {
         let mut st = test_state(38, 2);
+        st.cycle_timer = 20.0; // outside last-5s quota lock
         let (bx, by) = st.players[0].base_tile;
         for _ in 0..2 {
             st.units.push(GameState::make_unit(0, UnitKind::Plane, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
@@ -3449,15 +3581,18 @@ mod tests {
         st.update_ai_production(0.05);
         assert_eq!(st.count_units().1[0], 1, "should not buy emergency defender in 1v1");
 
-        // Now outnumbered (2v1 within <10 tiles) -> allowed to spend below Urgent reserve.
+        // Now heavily outnumbered (3v1 within <10 tiles) -> allowed to spend below Urgent reserve.
         let extra_enemy_idx = st.units.len();
         st.units.push(GameState::make_unit(1, UnitKind::Soldier, bx as f32 + 6.5, by as f32 + 0.5, 1.0));
+        let extra_enemy_idx2 = st.units.len();
+        st.units.push(GameState::make_unit(1, UnitKind::Soldier, bx as f32 + 6.0, by as f32 + 1.5, 1.0));
         st.update_ai_production(0.05);
-        assert_eq!(st.count_units().1[0], 2, "should buy emergency defender when outnumbered");
+        assert_eq!(st.count_units().1[0], 2, "should buy emergency defender when heavily outnumbered");
 
-        // Remove the extra enemy (now 1v2 in our favor), reset cooldown, but base actively losing HP
+        // Remove the extra enemies (now 1v2 in our favor), reset cooldown, but base actively losing HP
         // -> still allowed to spend below Urgent reserve.
         st.units[extra_enemy_idx].alive = false;
+        st.units[extra_enemy_idx2].alive = false;
         st.players[0].build_cooldown = 0.0;
         st.players[0].base_damage_timer = 3.0;
         st.update_ai_production(0.05);
@@ -3821,5 +3956,115 @@ mod tests {
         assert!(cobalt.max_walls > crimson.max_walls);
         assert_eq!(solar.bonus_threshold_extra, 0.0);
         assert_eq!(amethyst.target_planes, 3);
+    }
+
+    #[test]
+    fn mining_danger_zone_blocks_ambush_tile_until_cooldown_expires() {
+        let mut st = test_state(32, 2);
+        let (bx, by) = st.players[0].base_tile;
+        let base_x = bx as f32 + 0.5;
+        let base_y = by as f32 + 0.5;
+
+        // Deplete everything except two distant deposits: (20,20) and (28,6)
+        for v in &mut st.grid.resources {
+            *v = 0.0;
+        }
+        let i_ambush = st.grid.idx(20, 20);
+        let i_safe = st.grid.idx(28, 6);
+        st.grid.resources[i_ambush] = 100.0;
+        st.grid.resources[i_safe] = 100.0;
+
+        assert_eq!(
+            st.find_distant_rich_tile(0, base_x, base_y, &[]),
+            Some((20, 20))
+        );
+
+        // Blacklist (20,20) -> shuttle must choose (28,6) instead
+        st.add_mining_danger_zone(0, 20.5, 20.5, MINING_DANGER_DURATION);
+        assert_eq!(
+            st.find_distant_rich_tile(0, base_x, base_y, &[]),
+            Some((28, 6))
+        );
+
+        // After danger timer expires, (20,20) becomes eligible again
+        st.players[0].mining_danger_zones[0].2 = 0.05;
+        st.update_ai_production(0.1);
+        assert!(st.players[0].mining_danger_zones.is_empty());
+        assert_eq!(
+            st.find_distant_rich_tile(0, base_x, base_y, &[]),
+            Some((20, 20))
+        );
+    }
+
+    #[test]
+    fn urgent_reserve_skips_minor_3v2_outnumber_without_base_damage() {
+        let mut st = test_state(28, 2);
+        let (bx, by) = st.players[0].base_tile;
+        st.cycle_timer = 6.0; // urgent_tribute = true
+        st.players[0].resources = 110.0; // below quota=120 / urgent reserve=126
+        st.players[0].base_damage_timer = 0.0;
+        for _ in 0..3 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        }
+        for _ in 0..2 {
+            st.units.push(GameState::make_unit(0, UnitKind::Soldier, bx as f32 + 1.5, by as f32 + 0.5, 1.0));
+        }
+        for k in 0..3 {
+            st.units.push(GameState::make_unit(1, UnitKind::Soldier, bx as f32 + 5.0 + k as f32 * 0.5, by as f32 + 0.5, 1.0));
+        }
+
+        // 3v2 with base NOT losing HP -> must preserve Urgent reserve
+        st.update_ai_production(0.05);
+        assert_eq!(st.count_units().1[0], 2, "must not buy extra soldier in 3v2 during urgent reserve");
+
+        // 4v2 -> severe threat, allowed to spend below Urgent reserve
+        st.units.push(GameState::make_unit(1, UnitKind::Soldier, bx as f32 + 7.0, by as f32 + 0.5, 1.0));
+        st.update_ai_production(0.05);
+        assert_eq!(st.count_units().1[0], 3, "should buy emergency defender in 4v2 during urgent reserve");
+    }
+
+    #[test]
+    fn mining_plane_does_not_lift_workers_within_5s_of_quota() {
+        let mut st = test_state(38, 2);
+        let (bx, by) = st.players[0].base_tile;
+        st.cycle_timer = 4.0; // < 5s before quota
+        st.units.push(GameState::make_unit(0, UnitKind::Plane, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        for _ in 0..4 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.6, by as f32 + 0.6, 1.0));
+        }
+
+        st.step_simulation(0.05);
+        assert!(
+            !matches!(
+                st.units[0].plane_state,
+                PlaneState::Loading { mission: PlaneMission::Mining, .. }
+            ),
+            "must not queue new Mining pickup within 5s of quota"
+        );
+    }
+
+    #[test]
+    fn balanced_and_aggressive_scale_workers_when_quiet_or_high_quota() {
+        let mut st = test_state(48, 2);
+        st.cycle_number = 3;
+        st.cycle_timer = 30.0; // no urgent reserve
+        st.cycle_quota = 550.0; // > 500
+        st.sim_time = 60.0;
+        st.last_combat_time = 10.0; // quiet map (>= 15s)
+        st.players[0].resources = 500.0;
+        let (bx, by) = st.players[0].base_tile;
+
+        // Player 0 is Crimson (Aggressive, base target_workers = 4).
+        // With high quota + 1 plane -> target_workers scales up to 6.
+        st.units.push(GameState::make_unit(0, UnitKind::Plane, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        for _ in 0..4 {
+            st.units.push(GameState::make_unit(0, UnitKind::Worker, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        }
+        for _ in 0..4 {
+            st.units.push(GameState::make_unit(0, UnitKind::Soldier, bx as f32 + 0.5, by as f32 + 0.5, 1.0));
+        }
+
+        st.update_ai_production(0.05);
+        assert_eq!(st.count_units().0[0], 5, "Aggressive should build bonus worker when quota > 500 & quiet");
     }
 }

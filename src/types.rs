@@ -28,6 +28,8 @@ pub const PLANE_SAFE_HP_RATIO: f32 = 0.75;
 pub const PLANE_REPAIR_DURATION: f32 = 8.0;
 pub const PLANE_REPAIR_RATE: f32 = 0.10;
 pub const PLANE_RESERVE_RADIUS: f32 = 4.0;
+pub const MINING_DANGER_RADIUS: f32 = 7.0;
+pub const MINING_DANGER_DURATION: f32 = 18.0;
 pub const FIXED_SIM_DT: f32 = 1.0 / 60.0;
 pub const SIDEBAR_WIDTH: f32 = 330.0;
 
@@ -528,6 +530,7 @@ pub struct Player {
     pub power_produced: usize,
     pub power_used: usize,
     pub house_income_rate: f32,
+    pub mining_danger_zones: Vec<(f32, f32, f32)>,
 }
 
 impl Player {
@@ -603,6 +606,11 @@ pub enum SimAction {
         player_idx: usize,
         category: DecisionCategory,
         message: String,
+    },
+    MarkDangerZone {
+        player_idx: usize,
+        x: f32,
+        y: f32,
     },
 }
 
