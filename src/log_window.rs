@@ -263,6 +263,7 @@ pub async fn run_log_window(ipc_path: String) {
     let mut cleared_count = 0usize;
     let mut scroll = 0usize;
     let mut auto_scroll = true;
+    let mut dragging_scrollbar = false;
     let mut faction_filter: Option<usize> = None;
     let mut category_filter: Option<DecisionCategory> = None;
     let mut copy_feedback = 0.0f32;
@@ -439,6 +440,37 @@ pub async fn run_log_window(ipc_path: String) {
         let total = filtered.len();
         let max_scroll = total.saturating_sub(visible_rows);
 
+        if is_key_pressed(KeyCode::Up) {
+            auto_scroll = false;
+            scroll = scroll.saturating_sub(3);
+        }
+        if is_key_pressed(KeyCode::Down) {
+            let next = (scroll + 3).min(max_scroll);
+            scroll = next;
+            if next >= max_scroll {
+                auto_scroll = true;
+            }
+        }
+        if is_key_pressed(KeyCode::PageUp) {
+            auto_scroll = false;
+            scroll = scroll.saturating_sub(visible_rows);
+        }
+        if is_key_pressed(KeyCode::PageDown) {
+            let next = (scroll + visible_rows).min(max_scroll);
+            scroll = next;
+            if next >= max_scroll {
+                auto_scroll = true;
+            }
+        }
+        if is_key_pressed(KeyCode::Home) {
+            auto_scroll = false;
+            scroll = 0;
+        }
+        if is_key_pressed(KeyCode::End) {
+            scroll = max_scroll;
+            auto_scroll = true;
+        }
+
         if mx >= list_x && mx <= list_x + list_w && my >= list_y && my <= list_y + list_h {
             let (_, wy) = mouse_wheel();
             if wy > 0.01 {
@@ -453,7 +485,26 @@ pub async fn run_log_window(ipc_path: String) {
             }
         }
 
-        if auto_scroll {
+        let track_x = list_x + list_w - 8.0;
+        let track_y = list_y + 2.0;
+        let track_h = (list_h - 4.0).max(16.0);
+        let over_track = total > visible_rows
+            && mx >= track_x - 3.0
+            && mx <= track_x + 10.0
+            && my >= track_y
+            && my <= track_y + track_h;
+        if over_track && is_mouse_button_pressed(MouseButton::Left) {
+            dragging_scrollbar = true;
+        }
+        if !is_mouse_button_down(MouseButton::Left) {
+            dragging_scrollbar = false;
+        }
+        if dragging_scrollbar && total > visible_rows {
+            let ratio = ((my - track_y) / track_h).clamp(0.0, 1.0);
+            let next = (ratio * max_scroll as f32).round() as usize;
+            scroll = next;
+            auto_scroll = next >= max_scroll;
+        } else if auto_scroll {
             scroll = max_scroll;
         } else {
             scroll = scroll.min(max_scroll);
@@ -514,24 +565,27 @@ pub async fn run_log_window(ipc_path: String) {
             }
 
             if total > visible_rows {
-                let track_x = list_x + list_w - 8.0;
                 draw_rectangle(
                     track_x,
-                    list_y + 2.0,
+                    track_y,
                     6.0,
-                    list_h - 4.0,
+                    track_h,
                     Color::from_rgba(25, 32, 46, 255),
                 );
                 let thumb_ratio = (visible_rows as f32 / total as f32).clamp(0.08, 1.0);
-                let thumb_h = (list_h - 4.0) * thumb_ratio;
+                let thumb_h = track_h * thumb_ratio;
                 let pos_ratio = scroll as f32 / max_scroll.max(1) as f32;
-                let thumb_y = list_y + 2.0 + pos_ratio * (list_h - 4.0 - thumb_h);
+                let thumb_y = track_y + pos_ratio * (track_h - thumb_h);
                 draw_rectangle(
                     track_x,
                     thumb_y,
                     6.0,
                     thumb_h,
-                    Color::from_rgba(105, 135, 185, 255),
+                    if dragging_scrollbar || over_track {
+                        Color::from_rgba(145, 180, 230, 255)
+                    } else {
+                        Color::from_rgba(105, 135, 185, 255)
+                    },
                 );
             }
         }

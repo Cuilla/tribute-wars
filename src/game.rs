@@ -18,6 +18,8 @@ pub struct GameState {
     pub buildings: Vec<Building>,
     pub effects: Vec<VisualEffect>,
     pub logs: VecDeque<(String, Color)>,
+    pub event_scroll: usize,
+    pub event_scrollbar_drag: bool,
     pub event_copy_timer: f32,
     pub log_window: LogWindowHandle,
     pub sim_time: f32,
@@ -228,6 +230,8 @@ impl GameState {
             buildings: Vec::new(),
             effects: Vec::new(),
             logs: VecDeque::new(),
+            event_scroll: 0,
+            event_scrollbar_drag: false,
             event_copy_timer: 0.0,
             log_window,
             sim_time: 0.0,
@@ -346,8 +350,14 @@ impl GameState {
 
     pub fn push_log(&mut self, msg: String, color: Color) {
         self.logs.push_front((msg, color));
+        if self.event_scroll > 0 {
+            self.event_scroll += 1;
+        }
         while self.logs.len() > 50 {
             self.logs.pop_back();
+        }
+        if self.event_scroll >= self.logs.len() {
+            self.event_scroll = self.logs.len().saturating_sub(1);
         }
     }
 
@@ -3670,6 +3680,8 @@ mod tests {
             buildings: Vec::new(),
             effects: Vec::new(),
             logs: VecDeque::new(),
+            event_scroll: 0,
+            event_scrollbar_drag: false,
             event_copy_timer: 0.0,
             log_window: LogWindowHandle::detached(),
             sim_time: 20.0,

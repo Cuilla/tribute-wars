@@ -40,6 +40,8 @@ struct BenchmarkSnapshot {
 pub struct BenchmarkState {
     scripts: Vec<Arc<TppScript>>,
     selected_script: Option<usize>,
+    scripts_scroll: usize,
+    scripts_scrollbar_drag: bool,
     include_builtins: [bool; 8],
     map_size: usize,
     num_matches: usize,
@@ -62,6 +64,8 @@ impl BenchmarkState {
         let mut state = Self {
             scripts: Vec::new(),
             selected_script: None,
+            scripts_scroll: 0,
+            scripts_scrollbar_drag: false,
             include_builtins: [false; 8],
             map_size: 48,
             num_matches: 25,
@@ -156,12 +160,20 @@ impl BenchmarkState {
                 let _ = fs::write(&path, &self.editor_text);
 
                 let arc = Arc::new(script);
-                if let Some(pos) = self.scripts.iter().position(|s| s.name == name) {
+                let target_idx = if let Some(pos) = self.scripts.iter().position(|s| s.name == name)
+                {
                     self.scripts[pos] = arc;
-                    self.selected_script = Some(pos);
+                    pos
                 } else {
                     self.scripts.push(arc);
-                    self.selected_script = Some(self.scripts.len() - 1);
+                    self.scripts.len() - 1
+                };
+                self.selected_script = Some(target_idx);
+                let vis = 5usize;
+                if target_idx < self.scripts_scroll {
+                    self.scripts_scroll = target_idx;
+                } else if target_idx >= self.scripts_scroll + vis {
+                    self.scripts_scroll = target_idx + 1 - vis;
                 }
                 self.status_msg = format!("Saved & added \"{}\" -> scripts/{}.tpp", name, fname);
                 self.status_is_err = false;
@@ -479,6 +491,60 @@ impl BenchmarkState {
         draw_rectangle(lx, ly, lw, list_h, Color::from_rgba(10, 13, 20, 255));
         draw_rectangle_lines(lx, ly, lw, list_h, 1.0, Color::from_rgba(55, 68, 92, 255));
         let (mx, my) = mouse_position();
+        let row_h = 23.0;
+        let vis_scripts = ((list_h - 6.0) / row_h).floor().max(1.0) as usize;
+        let total_scripts = self.scripts.len();
+        let max_scripts_scroll = total_scripts.saturating_sub(vis_scripts);
+        let over_scripts = mx >= lx && mx <= lx + lw && my >= ly && my <= ly + list_h;
+        if over_scripts {
+            let (_, wy) = mouse_wheel();
+            if wy > 0.01 {
+                self.scripts_scroll = self.scripts_scroll.saturating_sub(1);
+            } else if wy < -0.01 {
+                self.scripts_scroll = (self.scripts_scroll + 1).min(max_scripts_scroll);
+            }
+        }
+        if total_scripts > vis_scripts {
+            let track_x = lx + lw - 7.0;
+            let track_y = ly + 3.0;
+            let track_h = (list_h - 6.0).max(12.0);
+            let over_track = mx >= track_x - 3.0
+                && mx <= track_x + 8.0
+                && my >= track_y
+                && my <= track_y + track_h;
+            if over_track && is_mouse_button_pressed(MouseButton::Left) {
+                self.scripts_scrollbar_drag = true;
+            }
+            if !is_mouse_button_down(MouseButton::Left) {
+                self.scripts_scrollbar_drag = false;
+            }
+            if self.scripts_scrollbar_drag {
+                let ratio = ((my - track_y) / track_h).clamp(0.0, 1.0);
+                self.scripts_scroll = (ratio * max_scripts_scroll as f32).round() as usize;
+            }
+            self.scripts_scroll = self.scripts_scroll.min(max_scripts_scroll);
+
+            draw_rectangle(track_x, track_y, 5.0, track_h, Color::from_rgba(24, 30, 44, 255));
+            let thumb_ratio = (vis_scripts as f32 / total_scripts as f32).clamp(0.15, 1.0);
+            let thumb_h = track_h * thumb_ratio;
+            let pos_ratio = self.scripts_scroll as f32 / max_scripts_scroll.max(1) as f32;
+            let thumb_y = track_y + pos_ratio * (track_h - thumb_h);
+            draw_rectangle(
+                track_x,
+                thumb_y,
+                5.0,
+                thumb_h,
+                if self.scripts_scrollbar_drag || over_track {
+                    Color::from_rgba(140, 175, 225, 255)
+                } else {
+                    Color::from_rgba(95, 125, 175, 255)
+                },
+            );
+        } else {
+            self.scripts_scroll = 0;
+            self.scripts_scrollbar_drag = false;
+        }
+
         if self.scripts.is_empty() {
             draw_text(
                 "No T++ scripts added yet.",
@@ -488,10 +554,17 @@ impl BenchmarkState {
                 Color::from_rgba(130, 145, 170, 255),
             );
         } else {
-            for (idx, sc) in self.scripts.iter().enumerate().take(5) {
-                let ry = ly + 4.0 + idx as f32 * 23.0;
+            let start = self.scripts_scroll.min(max_scripts_scroll);
+            let end = (start + vis_scripts).min(total_scripts);
+            let right_pad = if total_scripts > vis_scripts { 10.0 } else { 2.0 };
+            for (row, idx) in (start..end).enumerate() {
+                let sc = &self.scripts[idx];
+                let ry = ly + 4.0 + row as f32 * row_h;
                 let selected = self.selected_script == Some(idx);
-                let hovered = mx >= lx + 2.0 && mx <= lx + lw - 2.0 && my >= ry && my <= ry + 21.0;
+                let hovered = mx >= lx + 2.0
+                    && mx <= lx + lw - right_pad
+                    && my >= ry
+                    && my <= ry + 21.0;
                 let bg = if selected {
                     Color::from_rgba(44, 62, 92, 255)
                 } else if hovered {
@@ -499,13 +572,13 @@ impl BenchmarkState {
                 } else {
                     Color::from_rgba(18, 22, 32, 255)
                 };
-                draw_rectangle(lx + 2.0, ry, lw - 4.0, 21.0, bg);
+                draw_rectangle(lx + 2.0, ry, lw - right_pad - 2.0, 21.0, bg);
                 draw_rectangle(lx + 2.0, ry, 5.0, 21.0, sc.color);
                 draw_text(&truncate_chars(&sc.name, 20), lx + 14.0, ry + 15.0, 14.0, WHITE);
                 let rinfo = format!("{} | {}r", truncate_chars(&sc.archetype, 9), sc.rules.len());
                 draw_text(
                     &rinfo,
-                    lx + lw - 118.0,
+                    lx + lw - right_pad - 116.0,
                     ry + 15.0,
                     12.0,
                     Color::from_rgba(150, 170, 200, 255),

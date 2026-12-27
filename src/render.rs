@@ -656,7 +656,7 @@ impl GameState {
             y += card_h + 5.0;
         }
 
-        if y + 30.0 < sh {
+        if y + 36.0 < sh {
             y += 6.0;
             draw_text(
                 "EVENT LOG",
@@ -674,13 +674,89 @@ impl GameState {
                 self.copy_event_log();
             }
             y += 22.0;
-            for (msg, col) in &self.logs {
-                if y + 14.0 > sh - 8.0 {
-                    break;
+
+            let list_x = px;
+            let list_y = y;
+            let list_w = pw;
+            let list_h = (sh - list_y - 8.0).max(20.0);
+            draw_rectangle(list_x, list_y, list_w, list_h, Color::from_rgba(12, 15, 22, 255));
+            draw_rectangle_lines(
+                list_x,
+                list_y,
+                list_w,
+                list_h,
+                1.0,
+                Color::from_rgba(45, 56, 78, 255),
+            );
+
+            let line_h = 16.0;
+            let visible_rows = ((list_h - 4.0) / line_h).floor().max(1.0) as usize;
+            let total = self.logs.len();
+            let max_scroll = total.saturating_sub(visible_rows);
+
+            let (mx, my) = mouse_position();
+            let over_list =
+                mx >= list_x && mx <= list_x + list_w && my >= list_y && my <= list_y + list_h;
+            if over_list {
+                let (_, wy) = mouse_wheel();
+                if wy > 0.01 {
+                    self.event_scroll = self.event_scroll.saturating_sub(3);
+                } else if wy < -0.01 {
+                    self.event_scroll = (self.event_scroll + 3).min(max_scroll);
                 }
-                let clipped = truncate_chars(msg, 42);
-                draw_text(&clipped, px, y + 10.0, 13.0, *col);
-                y += 16.0;
+            }
+
+            if total > visible_rows {
+                let track_x = list_x + list_w - 7.0;
+                let track_y = list_y + 2.0;
+                let track_h = (list_h - 4.0).max(12.0);
+                let over_track = mx >= track_x - 3.0
+                    && mx <= track_x + 8.0
+                    && my >= track_y
+                    && my <= track_y + track_h;
+                if over_track && is_mouse_button_pressed(MouseButton::Left) {
+                    self.event_scrollbar_drag = true;
+                }
+                if !is_mouse_button_down(MouseButton::Left) {
+                    self.event_scrollbar_drag = false;
+                }
+                if self.event_scrollbar_drag {
+                    let ratio = ((my - track_y) / track_h).clamp(0.0, 1.0);
+                    self.event_scroll = (ratio * max_scroll as f32).round() as usize;
+                }
+                self.event_scroll = self.event_scroll.min(max_scroll);
+
+                draw_rectangle(track_x, track_y, 5.0, track_h, Color::from_rgba(24, 30, 44, 255));
+                let thumb_ratio = (visible_rows as f32 / total as f32).clamp(0.12, 1.0);
+                let thumb_h = track_h * thumb_ratio;
+                let pos_ratio = self.event_scroll as f32 / max_scroll.max(1) as f32;
+                let thumb_y = track_y + pos_ratio * (track_h - thumb_h);
+                draw_rectangle(
+                    track_x,
+                    thumb_y,
+                    5.0,
+                    thumb_h,
+                    if self.event_scrollbar_drag || over_track {
+                        Color::from_rgba(140, 175, 225, 255)
+                    } else {
+                        Color::from_rgba(95, 125, 175, 255)
+                    },
+                );
+            } else {
+                self.event_scroll = 0;
+                self.event_scrollbar_drag = false;
+            }
+
+            let start = self.event_scroll.min(max_scroll);
+            let end = (start + visible_rows).min(total);
+            let max_chars = if total > visible_rows { 39 } else { 41 };
+            let mut ry = list_y + 3.0;
+            for idx in start..end {
+                if let Some((msg, col)) = self.logs.get(idx) {
+                    let clipped = truncate_chars(msg, max_chars);
+                    draw_text(&clipped, list_x + 5.0, ry + 11.0, 13.0, *col);
+                    ry += line_h;
+                }
             }
         }
 
