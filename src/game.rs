@@ -1,3 +1,4 @@
+use crate::audio::SfxKind;
 use crate::grid::Grid;
 use crate::log_window::LogWindowHandle;
 use crate::rng::SeededRng;
@@ -21,6 +22,8 @@ pub struct GameState {
     pub event_scroll: usize,
     pub event_scrollbar_drag: bool,
     pub event_copy_timer: f32,
+    pub sfx_queue: Vec<SfxKind>,
+    pub emit_sfx: bool,
     pub log_window: LogWindowHandle,
     pub sim_time: f32,
     pub last_combat_time: f32,
@@ -243,6 +246,8 @@ impl GameState {
             event_scroll: 0,
             event_scrollbar_drag: false,
             event_copy_timer: 0.0,
+            sfx_queue: Vec::new(),
+            emit_sfx: !headless,
             log_window,
             sim_time: 0.0,
             last_combat_time: 0.0,
@@ -358,6 +363,15 @@ impl GameState {
         self.cam_y = (view_h - map_h_px) * 0.5;
     }
 
+    pub fn queue_sfx(&mut self, kind: SfxKind) {
+        if !self.emit_sfx {
+            return;
+        }
+        if self.sfx_queue.len() < 64 && !self.sfx_queue.contains(&kind) {
+            self.sfx_queue.push(kind);
+        }
+    }
+
     pub fn push_log(&mut self, msg: String, color: Color) {
         self.logs.push_front((msg, color));
         if self.event_scroll > 0 {
@@ -446,12 +460,15 @@ impl GameState {
         }
         if is_key_pressed(KeyCode::R) {
             self.reset_camera();
+            self.queue_sfx(SfxKind::UiClick);
         }
         if is_key_pressed(KeyCode::Space) {
             self.paused = !self.paused;
+            self.queue_sfx(SfxKind::UiClick);
         }
         if is_key_pressed(KeyCode::L) {
             self.log_window.toggle();
+            self.queue_sfx(SfxKind::UiClick);
         }
 
         let (mx, my) = mouse_position();
@@ -506,9 +523,14 @@ impl GameState {
         self.sim_time += dt;
         self.update_effects(dt);
 
+        let prev_timer = self.cycle_timer;
         self.cycle_timer -= dt;
         if self.cycle_timer <= 0.0 {
             self.resolve_cycle();
+        } else if self.cycle_timer <= 5.0
+            && (prev_timer.ceil() as i32) != (self.cycle_timer.ceil() as i32)
+        {
+            self.queue_sfx(SfxKind::CycleTick);
         }
 
         self.update_ai_production(dt);
@@ -541,6 +563,7 @@ impl GameState {
                         self.players[player_idx].resources += amount;
                         self.players[player_idx].total_mined += amount;
                         self.players[player_idx].emergency_worker_cooldown = 0.0;
+                        self.queue_sfx(SfxKind::MiningDeliver);
                     }
                 }
                 SimAction::SpawnLaser {
@@ -549,7 +572,13 @@ impl GameState {
                     x2,
                     y2,
                     color,
+                    is_turret,
                 } => {
+                    self.queue_sfx(if is_turret {
+                        SfxKind::TurretFire
+                    } else {
+                        SfxKind::Laser
+                    });
                     self.effects.push(VisualEffect::Laser {
                         x1,
                         y1,
@@ -572,6 +601,11 @@ impl GameState {
                             let col = self.players[owner].color;
                             let cargo = std::mem::take(&mut self.units[target_idx].cargo);
                             self.units[target_idx].alive = false;
+                            self.queue_sfx(if is_plane {
+                                SfxKind::PlaneLost
+                            } else {
+                                SfxKind::Explosion
+                            });
 
                             self.effects.push(VisualEffect::Ring {
                                 x: ux,
@@ -641,6 +675,7 @@ impl GameState {
                             let (tx, ty) = self.buildings[building_idx].tile;
                             self.buildings[building_idx].alive = false;
                             self.grid.set_occupant(tx, ty, TileOccupant::Empty);
+                            self.queue_sfx(SfxKind::Explosion);
                             self.effects.push(VisualEffect::Ring {
                                 x: tx as f32 + 0.5,
                                 y: ty as f32 + 0.5,
@@ -775,6 +810,7 @@ impl GameState {
                                     kind_label, count, PLANE_CAPACITY, mission_label
                                 ),
                             );
+                            self.queue_sfx(SfxKind::PlaneBoard);
                         }
                     }
                 }
@@ -862,6 +898,7 @@ impl GameState {
                             PlaneMission::Pickup => "Return shuttle drop",
                         };
                         if dropped_w + dropped_s > 0 {
+                            self.queue_sfx(SfxKind::PlaneDrop);
                             self.effects.push(VisualEffect::Ring {
                                 x: tx,
                                 y: ty,
@@ -940,6 +977,7 @@ impl GameState {
             attack_cooldown: 0.0,
             powered: false,
         });
+        self.queue_sfx(SfxKind::BuildStructure);
         true
     }
 
@@ -1037,6 +1075,7 @@ impl GameState {
                     x2: tx,
                     y2: ty,
                     color: Color::from_rgba(120, 240, 255, 255),
+                    is_turret: true,
                 });
             }
         }
@@ -1262,6 +1301,7 @@ impl GameState {
                                     DecisionCategory::Production,
                                     format!("T++ built {:?}", ukind),
                                 );
+                                self.queue_sfx(SfxKind::BuildUnit);
                             }
                         }
                     }
@@ -1490,6 +1530,7 @@ impl GameState {
                     hp_mult,
                 ));
                 self.push_decision(p_idx, DecisionCategory::Production, reason);
+                self.queue_sfx(SfxKind::BuildUnit);
             }
 
             // Build fortifications on their own cooldown so AIs actively fortify
@@ -2529,6 +2570,7 @@ impl GameState {
                         x2: tx,
                         y2: ty,
                         color: self.players[owner].color,
+                        is_turret: false,
                     });
                 }
                 return;
@@ -2566,6 +2608,7 @@ impl GameState {
                                 x2: bfx,
                                 y2: bfy,
                                 color: self.players[owner].color,
+                                is_turret: false,
                             });
                         }
                         return;
@@ -2627,6 +2670,7 @@ impl GameState {
                             x2: bx as f32 + 0.5,
                             y2: by as f32 + 0.5,
                             color: self.players[owner].color,
+                            is_turret: false,
                         });
                     }
                     return;
@@ -2663,6 +2707,7 @@ impl GameState {
                                     x2: bfx,
                                     y2: bfy,
                                     color: self.players[owner].color,
+                                    is_turret: false,
                                 });
                             }
                             return;
@@ -3363,6 +3408,7 @@ impl GameState {
 
         let mut to_eliminate = Vec::new();
         let mut to_reward: Vec<(usize, f32)> = Vec::new();
+        let mut any_paid = false;
 
         for p_idx in 0..self.players.len() {
             if !self.players[p_idx].alive {
@@ -3380,6 +3426,7 @@ impl GameState {
             } else {
                 self.players[p_idx].resources -= quota;
                 self.players[p_idx].total_tribute_sent += quota;
+                any_paid = true;
 
                 let surplus = self.players[p_idx].resources;
                 let threshold = bonus_min
@@ -3415,6 +3462,10 @@ impl GameState {
         for (p_idx, had) in to_eliminate {
             let reason = format!("Missed C{} Quota ({:.0}/{:.0})", cycle, had, quota);
             self.eliminate_player(p_idx, &reason);
+        }
+
+        if any_paid && to_reward.is_empty() {
+            self.queue_sfx(SfxKind::CyclePaid);
         }
 
         for (p_idx, extra_sent) in to_reward {
@@ -3520,6 +3571,7 @@ impl GameState {
             DecisionCategory::Tribute,
             format!("Unlocked reward [{}]", reward.name()),
         );
+        self.queue_sfx(SfxKind::Reward);
     }
 
     fn eliminate_player(&mut self, p_idx: usize, reason: &str) {
@@ -3556,6 +3608,7 @@ impl GameState {
         }
 
         self.push_log(format!("{} ELIMINATED ({})", name, reason), col);
+        self.queue_sfx(SfxKind::Eliminated);
     }
 
     fn check_winner(&mut self) {
@@ -3570,6 +3623,7 @@ impl GameState {
             let winner_name = self.players[winner_id].name.clone();
             self.winner_announced = true;
             self.winner = Some(format!("{} WINS THE ARENA!", winner_name));
+            self.queue_sfx(SfxKind::Victory);
 
             let mut converted = 0usize;
             for b in &mut self.buildings {
@@ -3616,6 +3670,7 @@ impl GameState {
         } else if alive.is_empty() && !self.winner_announced {
             self.winner_announced = true;
             self.winner = Some("MUTUAL ANNIHILATION (DRAW)".to_string());
+            self.queue_sfx(SfxKind::Eliminated);
             self.push_log(
                 "All AIs were eliminated simultaneously!".to_string(),
                 Color::from_rgba(255, 120, 120, 255),
@@ -3694,6 +3749,8 @@ mod tests {
             event_scroll: 0,
             event_scrollbar_drag: false,
             event_copy_timer: 0.0,
+            sfx_queue: Vec::new(),
+            emit_sfx: false,
             log_window: LogWindowHandle::detached(),
             sim_time: 20.0,
             last_combat_time: 20.0,

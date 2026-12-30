@@ -1,3 +1,4 @@
+mod audio;
 mod benchmark;
 mod game;
 mod grid;
@@ -8,6 +9,7 @@ mod tpp;
 mod types;
 mod ui;
 
+use audio::{AudioEngine, SfxKind};
 use benchmark::BenchmarkState;
 use game::GameState;
 use macroquad::prelude::*;
@@ -35,6 +37,7 @@ fn log_window_conf() -> Conf {
 }
 
 async fn run_game() {
+    let mut audio = AudioEngine::load().await;
     let mut screen = AppScreen::Menu;
     let (available_tpp, tpp_errs) = tpp::load_scripts_from_dir();
     let tpp_status = if !tpp_errs.is_empty() {
@@ -59,8 +62,9 @@ async fn run_game() {
 
     loop {
         match screen {
-            AppScreen::Menu => match draw_setup_menu(&mut cfg) {
+            AppScreen::Menu => match draw_setup_menu(&mut cfg, &mut audio) {
                 MenuAction::StartSimulation(new_game) => {
+                    audio.play(SfxKind::StartSim);
                     game = Some(new_game);
                     screen = AppScreen::Simulation;
                 }
@@ -71,26 +75,57 @@ async fn run_game() {
                 MenuAction::None => {}
             },
             AppScreen::Simulation => {
+                if is_key_pressed(KeyCode::M) {
+                    audio.toggle_mute();
+                    if !audio.muted {
+                        audio.play(SfxKind::UiClick);
+                    }
+                }
                 if let Some(ref mut g) = game {
                     let dt = get_frame_time().min(0.05);
                     g.update(dt);
-                    let action = g.draw();
+                    audio.play_queue(&mut g.sfx_queue);
+                    let action = g.draw(audio.muted, audio.volume);
+                    audio.play_queue(&mut g.sfx_queue);
                     match action {
                         SidebarAction::Menu => {
+                            audio.play(SfxKind::UiClick);
                             game = None;
                             screen = AppScreen::Menu;
                         }
                         SidebarAction::Restart => {
                             g.restart();
+                            audio.play(SfxKind::StartSim);
+                        }
+                        SidebarAction::ToggleMute => {
+                            audio.toggle_mute();
+                            if !audio.muted {
+                                audio.play(SfxKind::UiClick);
+                            }
+                        }
+                        SidebarAction::VolumeDown => {
+                            audio.adjust_volume(-0.10);
+                            audio.play(SfxKind::UiClick);
+                        }
+                        SidebarAction::VolumeUp => {
+                            audio.adjust_volume(0.10);
+                            audio.play(SfxKind::UiClick);
                         }
                         SidebarAction::None => {}
                     }
                 }
             }
             AppScreen::Benchmark => {
+                if is_key_pressed(KeyCode::M) {
+                    audio.toggle_mute();
+                    if !audio.muted {
+                        audio.play(SfxKind::UiClick);
+                    }
+                }
                 if let Some(ref mut b) = bench {
                     let dt = get_frame_time().min(0.05);
                     if b.draw(dt) {
+                        audio.play(SfxKind::UiClick);
                         bench = None;
                         let (scripts, errs) = tpp::load_scripts_from_dir();
                         cfg.available_tpp = scripts;

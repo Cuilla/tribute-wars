@@ -1,3 +1,4 @@
+use crate::audio::{AudioEngine, SfxKind};
 use crate::game::GameState;
 use crate::tpp::load_scripts_from_dir;
 use crate::types::{faction_profile, quota_for_map, truncate_chars, GameConfig};
@@ -47,7 +48,7 @@ pub enum MenuAction {
     OpenBenchmark,
 }
 
-pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
+pub fn draw_setup_menu(cfg: &mut GameConfig, audio: &mut AudioEngine) -> MenuAction {
     clear_background(Color::from_rgba(14, 17, 25, 255));
 
     while let Some(c) = get_char_pressed() {
@@ -68,6 +69,25 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
 
     draw_rectangle(px, py, panel_w, panel_h, Color::from_rgba(22, 27, 39, 255));
     draw_rectangle_lines(px, py, panel_w, panel_h, 2.0, Color::from_rgba(70, 90, 125, 255));
+
+    let sfx_lbl = if audio.muted || audio.volume <= 0.001 {
+        "MUTED"
+    } else {
+        "SFX ON"
+    };
+    if ui_button(
+        px + panel_w - 86.0,
+        py + 12.0,
+        72.0,
+        24.0,
+        sfx_lbl,
+        !audio.muted && audio.volume > 0.001,
+    ) {
+        audio.toggle_mute();
+        if !audio.muted {
+            audio.play(SfxKind::UiClick);
+        }
+    }
 
     let title = "TRIBUTE WARS : AI SPECTATOR";
     let tdim = measure_text(title, None, 32, 1.0);
@@ -106,6 +126,7 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
     if ui_button(left + 344.0, y, 124.0, 36.0, "Randomize", false) {
         let r = (get_time() * 1_000_000.0) as u64 ^ 0x517CC1B727220A95;
         cfg.seed_input = format!("{}", r % 999_999_999);
+        audio.play(SfxKind::UiClick);
     }
     y += 68.0;
 
@@ -130,6 +151,7 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
     for (idx, &(sz, lbl)) in sizes.iter().enumerate() {
         if ui_button(left + idx as f32 * 119.0, y, 111.0, 34.0, lbl, cfg.map_size == sz) {
             cfg.map_size = sz;
+            audio.play(SfxKind::UiClick);
         }
     }
     y += 68.0;
@@ -194,10 +216,12 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
             if selected {
                 if cfg.total_selected() > 2 {
                     cfg.selected_factions.retain(|&id| id != fid);
+                    audio.play(SfxKind::UiClick);
                 }
             } else if cfg.total_selected() < 8 {
                 cfg.selected_factions.push(fid);
                 cfg.selected_factions.sort_unstable();
+                audio.play(SfxKind::UiClick);
             }
         }
     }
@@ -212,6 +236,7 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
         Color::from_rgba(165, 225, 255, 255),
     );
     if ui_button(left + list_w - 66.0, y - 3.0, 66.0, 22.0, "Scan", false) {
+        audio.play(SfxKind::UiClick);
         let (scripts, errs) = load_scripts_from_dir();
         cfg.available_tpp = scripts;
         cfg.selected_tpp
@@ -338,9 +363,11 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
                 if selected {
                     if cfg.total_selected() > 2 {
                         cfg.selected_tpp.retain(|n| n != &sc.name);
+                        audio.play(SfxKind::UiClick);
                     }
                 } else if cfg.total_selected() < 8 {
                     cfg.selected_tpp.push(sc.name.clone());
+                    audio.play(SfxKind::UiClick);
                 }
             }
         }
@@ -370,6 +397,7 @@ pub fn draw_setup_menu(cfg: &mut GameConfig) -> MenuAction {
         ));
     }
     if ui_button(left + 286.0, y, 210.0, 44.0, "BENCHMARK (T++)", false) {
+        audio.play(SfxKind::UiClick);
         return MenuAction::OpenBenchmark;
     }
 

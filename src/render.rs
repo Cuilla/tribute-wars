@@ -1,10 +1,11 @@
+use crate::audio::SfxKind;
 use crate::game::GameState;
 use crate::types::*;
 use crate::ui::ui_button;
 use macroquad::prelude::*;
 
 impl GameState {
-    pub fn draw(&mut self) -> SidebarAction {
+    pub fn draw(&mut self, audio_muted: bool, audio_volume: f32) -> SidebarAction {
         clear_background(Color::from_rgba(14, 16, 22, 255));
 
         let view_w = screen_width() - SIDEBAR_WIDTH;
@@ -448,10 +449,10 @@ impl GameState {
             draw_text(&sub, bx + (bw - sdims.width) * 0.5, by + 66.0, 16.0, LIGHTGRAY);
         }
 
-        self.draw_sidebar()
+        self.draw_sidebar(audio_muted, audio_volume)
     }
 
-    fn draw_sidebar(&mut self) -> SidebarAction {
+    fn draw_sidebar(&mut self, audio_muted: bool, audio_volume: f32) -> SidebarAction {
         let sx = screen_width() - SIDEBAR_WIDTH;
         let sh = screen_height();
         let mut action = SidebarAction::None;
@@ -521,12 +522,14 @@ impl GameState {
         let pause_label = if self.paused { "Resume" } else { "Pause" };
         if ui_button(px, y, 60.0, 26.0, pause_label, self.paused) {
             self.paused = !self.paused;
+            self.queue_sfx(SfxKind::UiClick);
         }
         let speeds = [(1.0, "1x"), (2.0, "2x"), (4.0, "4x"), (8.0, "8x")];
         for (idx, &(spd, lbl)) in speeds.iter().enumerate() {
             let bx = px + 63.0 + idx as f32 * 31.0;
             if ui_button(bx, y, 28.0, 26.0, lbl, (self.sim_speed - spd).abs() < 0.1) {
                 self.sim_speed = spd;
+                self.queue_sfx(SfxKind::UiClick);
             }
         }
         if ui_button(px + 188.0, y, 60.0, 26.0, "Restart", false) {
@@ -539,17 +542,32 @@ impl GameState {
 
         let log_open = self.log_window.is_open();
         let log_label = if log_open {
-            "Close AI Decision Log Window (L)"
+            "Close Log Window (L)"
         } else {
-            "Open AI Decision Log Window (L)"
+            "Decision Log (L)"
         };
-        if ui_button(px, y, pw, 26.0, log_label, log_open) {
+        if ui_button(px, y, 166.0, 26.0, log_label, log_open) {
             self.log_window.toggle();
+            self.queue_sfx(SfxKind::UiClick);
+        }
+        let sfx_lbl = if audio_muted || audio_volume <= 0.001 {
+            "MUTED".to_string()
+        } else {
+            format!("SFX {}%", (audio_volume * 100.0).round() as u32)
+        };
+        if ui_button(px + 170.0, y, 70.0, 26.0, &sfx_lbl, !audio_muted && audio_volume > 0.001) {
+            action = SidebarAction::ToggleMute;
+        }
+        if ui_button(px + 244.0, y, 27.0, 26.0, "-", false) {
+            action = SidebarAction::VolumeDown;
+        }
+        if ui_button(px + 275.0, y, 27.0, 26.0, "+", false) {
+            action = SidebarAction::VolumeUp;
         }
         y += 32.0;
 
         draw_text(
-            "WASD/RMB Pan | Wheel Zoom | R Reset | L Log",
+            "WASD/RMB Pan | Wheel Zoom | R Reset | M Mute",
             px,
             y + 10.0,
             12.5,
@@ -672,6 +690,7 @@ impl GameState {
             };
             if ui_button(px + pw - 62.0, y - 3.0, 62.0, 20.0, copy_lbl, self.event_copy_timer > 0.0) {
                 self.copy_event_log();
+                self.queue_sfx(SfxKind::UiClick);
             }
             y += 22.0;
 

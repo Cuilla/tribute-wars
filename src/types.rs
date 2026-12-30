@@ -308,6 +308,9 @@ pub enum SidebarAction {
     None,
     Menu,
     Restart,
+    ToggleMute,
+    VolumeDown,
+    VolumeUp,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -631,7 +634,14 @@ pub enum SimAction {
         dmg: f32,
     },
     Deposit { player_idx: usize, amount: f32 },
-    SpawnLaser { x1: f32, y1: f32, x2: f32, y2: f32, color: Color },
+    SpawnLaser {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: Color,
+        is_turret: bool,
+    },
     BoardUnit { plane_idx: usize, passenger_idx: usize },
     UnloadPlane {
         plane_idx: usize,
